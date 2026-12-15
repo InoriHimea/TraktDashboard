@@ -8,7 +8,7 @@
 
 1. Chrome 打开 `chrome://extensions`；Edge 打开 `edge://extensions`。
 2. 手动打开「开发者模式」，点击「加载已解压的扩展」。
-3. 选择目录 `/Users/inorihimea/kiro/trakt-dashboard/extensions/rss-push/`，不要选择仓库根目录。
+3. 选择仓库内的 `extensions/rss-push/` 目录，不要选择仓库根目录。
 4. 可自行将扩展固定到工具栏。代码修改后，在扩展管理页手动点击「重新加载」。
 
 这些是用户手动操作指南；本实现不自动安装扩展，不发布应用商店。
@@ -71,7 +71,7 @@ M1 绑定限制与 API 同步：正整数 TMDB ID；季号 **1–99**（特别�
 Node 20 或更新版本，无依赖、无构建步骤：
 
 ```bash
-node --test /Users/inorihimea/kiro/trakt-dashboard/extensions/rss-push/test/*.test.mjs
+node --test extensions/rss-push/test/*.test.mjs
 ```
 
 测试使用 Node 内置 `node:test` / `assert` / `Response` 与内存 Chromium mock，**不会访问网络、NAS 或 RSS provider，不会安装浏览器扩展**。覆盖来源与公网 HTTP 拒绝、明确 RSS 发现、MV3 权限与静态 popup、防注入、固定请求路径 / cookies / redirect、安全状态与相同 requestId 重试、并发去重、worker 重启恢复、session 清理、错误不误报成功及 uncertain 禁止重发。真实浏览器加载与实际 Dash 配对需按上面步骤由用户手动验收。
