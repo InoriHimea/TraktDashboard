@@ -36,6 +36,7 @@ jobs:
                   python3 -m unittest discover -s scripts/tests -p 'test_smoke_config.py'
                   python3 -m unittest discover -s scripts/tests -p 'test_runtime_deps.py'
                   python3 -B -m unittest discover -s scripts/tests -p 'test_verify_api_image.py'
+                  python3 -B -m unittest discover -s scripts/tests -p 'test_smoke_postgres.py'
                   node --test scripts/tests/smoke-http.test.mjs
 
             - name: Run quality gate
@@ -228,6 +229,18 @@ jobs:
             # Compose scopes the wait to this project and fails on missing/unhealthy services.
             - name: Start services and wait for health (max 90s)
               run: docker compose --env-file /dev/null up -d --wait --wait-timeout 90
+
+            # The synthetic stack must stay empty for the API that just started: only the
+            # image's bootstrap role, no application users, and every journal entry applied.
+            - name: Verify PG16 migration journal and empty application data
+              run: |
+                  docker compose --env-file /dev/null exec -T postgres sh -c \
+                    'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' <<'SQL' \
+                    | python3 -B scripts/verify-smoke-postgres.py
+                      select 'roles=' || count(*) from pg_roles where rolname not like 'pg\_%';
+                      select 'users=' || count(*) from user_settings;
+                      select 'migrations=' || count(*) from drizzle.__drizzle_migrations;
+                  SQL
 
             # Use service DNS inside the internal network; publish no host ports.
             # Stream the standalone probe over stdin, without mounts or importing the app.
