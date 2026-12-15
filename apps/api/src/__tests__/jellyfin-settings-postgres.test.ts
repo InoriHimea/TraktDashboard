@@ -26,7 +26,8 @@ vi.mock("../lib/secret.js", () => ({
 }));
 import { settingsRoutes } from "../routes/settings.js";
 
-const ROOT = "/Users/inorihimea/.claude/task-evidence/20261102-trakt-td020-pg-contract-095b2116";
+// The contract fixtures live outside the repository; this file is excluded from the default vitest run.
+const ROOT = "/path/to/td020-pg-contract-evidence";
 const SOCKET = "/private/tmp/td020pg-095b2116-2la17nyc/socket";
 const SOCKET_FILE = `${SOCKET}/.s.PGSQL.55441`;
 const SCHEMA = "td020_settings_contract";
