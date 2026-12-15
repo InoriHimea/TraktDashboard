@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="zh-CN">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>TraktDash RSS 推送</title>
+        <link rel="stylesheet" href="popup.css" />
+        <script type="module" src="popup.mjs"></script>
+    </head>
+    <body>
+        <header>
+            <p class="eyebrow">TRAKTDASH · RSS PUSH</p>
+            <h1>把订阅交给 Dash</h1>
+            <p class="intro">默认保存草稿。即使创建任务，也始终保持禁用。</p>
+        </header>
+
+        <main>
+            <section aria-label="配对设置" class="card">
+                <details id="settings">
+                    <summary>
+                        Dash 配对与权限 <span id="pairing-status" class="muted">尚未配对</span>
+                    </summary>
+                    <form id="config-form" autocomplete="off">
+                        <label for="dash-origin">Dash origin</label>
+                        <input
+                            id="dash-origin"
+                            type="url"
+                            placeholder="https://dash.example.com"
+                            required
+                            spellcheck="false"
+                            autocapitalize="off"
+                            aria-describedby="origin-help"
+                        />
+                        <p id="origin-help" class="help">
+                            只填协议、主机和端口，不填 /rss。仅用户点击保存后授予此主机权限。
+                        </p>
+
+                        <label for="pairing-token">受限配对 token</label>
+                        <input
+                            id="pairing-token"
+                            type="password"
+                            placeholder="rssx_…"
+                            autocomplete="off"
+                            spellcheck="false"
+                            autocapitalize="off"
+                            aria-describedby="token-help"
+                        />
+                        <p id="token-help" class="help">
+                            只用 Dash 签发的 rssx_ opaque token，<strong>不要输入 NAS 密码</strong
+                            >。同一 origin 留空可保留已保存的 token。
+                        </p>
+
+                        <label class="check warning" id="http-ack-row" hidden>
+                            <input id="http-ack" type="checkbox" />
+                            <span
+                                >我确认这是 LAN / loopback HTTP，了解配对 token 将明文传输。公网
+                                HTTP 不允许。</span
+                            >
+                        </label>
+                        <button id="save-config" type="submit" class="primary">
+                            保存并授予此站点权限
+                        </button>
+                        <details class="remove-pairing">
+                            <summary>移除配对</summary>
+                            <label class="check"
+                                ><input id="unpair-confirm" type="checkbox" /><span
+                                    >清除本扩展保存的配对与临时数据，撤回主机权限（不撤销 Dash 上的
+                                    token）。</span
+                                ></label
+                            >
+                            <button id="clear-config" type="button" class="quiet">
+                                确认移除配对
+                            </button>
+                        </details>
+                    </form>
+                </details>
+                <p id="configured-origin" class="configured-origin" hidden></p>
+            </section>
+
+            <form id="push-form" autocomplete="off">
+                <fieldset id="push-fields">
+                    <section class="card" aria-labelledby="feed-heading">
+                        <div class="section-heading">
+                            <h2 id="feed-heading">1 · RSS 链接</h2>
+                            <button id="discover" type="button" class="quiet small">
+                                读取当前页 RSS
+                            </button>
+                        </div>
+                        <p class="help">
+                            仅此点击会读取当前活动页中的明确 RSS 链接；不读
+                            cookie，不查看其他标签页。
+                        </p>
+                        <div id="candidate-row" hidden>
+                            <label for="candidates">选择页面上的订阅</label>
+                            <select id="candidates"></select>
+                        </div>
+                        <label for="feed-url"
+                            >RSS 地址 <span class="muted">也可手工粘贴</span></label
+                        >
+                        <textarea
+                            id="feed-url"
+                            rows="2"
+                            required
+                            spellcheck="false"
+                            autocapitalize="off"
+                            placeholder="https://mikanani.me/RSS/Bangumi?bangumiId=…"
+                            aria-describedby="feed-help"
+                        ></textarea>
+                        <div class="help-row">
+                            <p id="feed-help" class="help">
+                                支持蜜柑 / 爱恋。私有订阅 URL 不写入长期存储。
+                            </p>
+                            <button id="clear-feed" type="button" class="quiet small">清空</button>
+                        </div>
+                    </section>
+
+                    <section class="card" aria-labelledby="binding-heading">
+                        <h2 id="binding-heading">2 · 模板与作品绑定</h2>
+                        <div class="template-row">
+                            <div>
+                                <label for="template">RSS 模板</label
+                                ><select id="template" required>
+                                    <option value="">先获取模板</option>
+                                </select>
+                            </div>
+                            <button id="load-templates" type="button" class="quiet">
+                                获取模板
+                            </button>
+                        </div>
+                        <p id="template-help" class="help">
+                            模板需在 Dash 预先配置；只显示与该 feed 来源一致的模板。
+                        </p>
+                        <div class="two-column">
+                            <div>
+                                <label for="tmdb-id">TMDB ID（剧集）</label
+                                ><input
+                                    id="tmdb-id"
+                                    type="number"
+                                    min="1"
+                                    step="1"
+                                    inputmode="numeric"
+                                    required
+                                    placeholder="例如 123456"
+                                />
+                            </div>
+                            <div>
+                                <label for="season">季号</label
+                                ><input
+                                    id="season"
+                                    type="number"
+                                    min="1"
+                                    max="99"
+                                    step="1"
+                                    inputmode="numeric"
+                                    required
+                                    value="1"
+                                />
+                            </div>
+                        </div>
+                        <label for="title">作品名</label
+                        ><input
+                            id="title"
+                            type="text"
+                            maxlength="120"
+                            required
+                            placeholder="对应这一季的作品名"
+                        />
+                        <label for="alias">Alias / 别名</label
+                        ><input
+                            id="alias"
+                            type="text"
+                            maxlength="80"
+                            placeholder="默认使用作品名"
+                            aria-describedby="alias-help"
+                        />
+                        <p id="alias-help" class="help">
+                            留空默认作品名；别名最多 80 字，作品名超过 80 字时请明确填写短别名。M1
+                            每次绑定一个别名。
+                        </p>
+                        <div class="two-column">
+                            <div>
+                                <label for="episode-start"
+                                    >起始集数 <span class="muted">可选</span></label
+                                ><input
+                                    id="episode-start"
+                                    type="number"
+                                    min="1"
+                                    max="9999"
+                                    step="1"
+                                    inputmode="numeric"
+                                    placeholder="不限制"
+                                />
+                            </div>
+                            <div>
+                                <label for="episode-end"
+                                    >结束集数 <span class="muted">可选</span></label
+                                ><input
+                                    id="episode-end"
+                                    type="number"
+                                    min="1"
+                                    max="9999"
+                                    step="1"
+                                    inputmode="numeric"
+                                    placeholder="不限制"
+                                />
+                            </div>
+                        </div>
+                        <p class="help">
+                            季号支持 1–99（不含特别篇 0）。集数起止需同时填写，范围最多 200
+                            集；也可同时留空。
+                        </p>
+                        <label class="check important"
+                            ><input id="single-season" type="checkbox" required /><span
+                                >我明确确认：此 feed 只包含上述这一季，<strong
+                                    >不是跨季 / 合集 feed</strong
+                                >。</span
+                            ></label
+                        >
+                        <label class="check"
+                            ><input id="binding-confirmed" type="checkbox" required /><span
+                                >我已核对模板、TMDB ID、作品名、季号、别名及集数范围。</span
+                            ></label
+                        >
+                    </section>
+
+                    <section class="card" aria-labelledby="mode-heading">
+                        <h2 id="mode-heading">3 · 推送方式</h2>
+                        <label for="mode" class="sr-only">推送方式</label>
+                        <select id="mode">
+                            <option value="draft" selected>保存草稿（推荐）</option>
+                            <option value="create-disabled">创建禁用任务（不启用下载）</option>
+                        </select>
+                        <p id="mode-help" class="help">
+                            草稿可在 Dash RSS 页面继续核对。扩展没有启用任务或下载的接口。
+                        </p>
+                        <p id="disabled-warning" class="warning" hidden>
+                            将请求创建一个禁用任务；成功也只表示 created-disabled，未启用、未下载。
+                        </p>
+                        <button id="push" type="submit" class="primary full">确认并保存草稿</button>
+                    </section>
+                </fieldset>
+            </form>
+
+            <section
+                id="operation-panel"
+                class="card operation"
+                aria-labelledby="operation-heading"
+                aria-live="polite"
+                hidden
+            >
+                <h2 id="operation-heading">本次推送</h2>
+                <p id="operation-message"></p>
+                <p class="help">请求 ID <code id="request-id"></code></p>
+                <p id="draft-id" class="help" hidden></p>
+                <div class="button-row">
+                    <button id="open-dash" type="button" class="quiet">打开 Dash RSS 页面</button
+                    ><button id="retry" type="button" class="primary" hidden>
+                        相同请求 ID 重试
+                    </button>
+                </div>
+                <label id="reset-ack-row" class="check warning" hidden
+                    ><input id="reset-ack" type="checkbox" /><span
+                        >我已在 Dash
+                        核对本次请求状态。仅因超时就开始新请求，可能造成重复创建。</span
+                    ></label
+                >
+                <button id="reset-operation" type="button" class="quiet full">
+                    开始下一次推送
+                </button>
+            </section>
+
+            <p id="feedback" role="status" aria-live="polite" hidden></p>
+            <p id="error" role="alert" hidden></p>
+        </main>
+        <footer>链接只是传给已配对的 Dash。扩展不访问 NAS，也不直接抓取 RSS。</footer>
+    </body>
+</html>

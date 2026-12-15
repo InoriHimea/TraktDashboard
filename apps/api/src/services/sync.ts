@@ -36,6 +36,10 @@ import type {
     TraktRatingMovie,
 } from "./trakt.js";
 import { getTmdbShow, getTmdbSeason, getTmdbMovie } from "./tmdb.js";
+import type { TmdbShow, TmdbSeason, TmdbMovie } from "./tmdb.js";
+import { fetchJellyfinCollectionInventory, type JellyfinCollectionItem } from "./jellyfin.js";
+import { decryptToken } from "../lib/encrypt.js";
+import { resolveApiSecret } from "../lib/secret.js";
 import pLimit from "p-limit";
 import dayjs from "dayjs";
 import { withTimeout } from "../lib/timeout.js";
@@ -43,6 +47,12 @@ import { buildLanguageFallbackChain } from "@trakt-dashboard/i18n";
 import { startSyncRun, endSyncRun, recordError } from "../lib/observability.js";
 
 // Concurrency: 5 shows in parallel, each show's seasons also fetched in parallel
+import {
+    HistoryIdentityConflictError,
+    recordTraktEpisodeProgress,
+    upsertIncrementalTraktHistory,
+} from "./sync-history.js";
+
 const SHOW_CONCURRENCY = 5;
 const SEASON_CONCURRENCY = 4;
 // Per-show hard timeout (ms) — prevents one stuck show from blocking a slot forever
@@ -276,18 +286,18 @@ export async function triggerFullSync(userId: number): Promise<void> {
             .where(eq(syncState.userId, userId));
         await syncRatings(userId);
 
-        // Sync collection after ratings (add-only local archive)
-        await db
-            .update(syncState)
-            .set({ currentShow: "Syncing collection…", updatedAt: new Date() })
-            .where(eq(syncState.userId, userId));
-        await syncUserCollection(userId);
+        // Jellyfin Collection synchronization has an independent daily scheduler so the Trakt
+        // metadata/history run never reads or writes the capped remote Collection.
 
+        const hasFailedShows = failureMap.size > 0;
         await db
             .update(syncState)
             .set({
-                status: "completed",
-                lastSyncAt: new Date(),
+                status: hasFailedShows ? "error" : "completed",
+                error: hasFailedShows
+                    ? `${failureMap.size} show(s) failed; history cursor retained for retry`
+                    : null,
+                ...(hasFailedShows ? {} : { lastSyncAt: new Date() }),
                 currentShow: null,
                 progress: processed,
                 failedShows: Array.from(failureMap.values()),
@@ -295,7 +305,9 @@ export async function triggerFullSync(userId: number): Promise<void> {
             })
             .where(eq(syncState.userId, userId));
 
-        console.log(`[sync] Full sync complete. ${failureMap.size} failures.`);
+        console.log(
+            `[sync] Full sync ${hasFailedShows ? "incomplete" : "complete"}. ${failureMap.size} failures.`,
+        );
     } catch (e) {
         recordError();
         await db
@@ -329,11 +341,18 @@ export async function triggerIncrementalSync(userId: number): Promise<void> {
         const history = await trakt.getHistory(userId, startAt);
         console.log(`[sync:incr] ${history.length} new entries since ${startAt || "beginning"}`);
 
+        let unresolvedHistoryEntries = 0;
         const showMap = new Map<number, typeof history>();
         for (const entry of history) {
-            if (entry.type !== "episode") continue;
+            if (entry.type !== "episode") {
+                if (entry.type !== "movie") unresolvedHistoryEntries++;
+                continue;
+            }
             const tmdbId = entry.show!.ids.tmdb;
-            if (!tmdbId) continue;
+            if (!tmdbId) {
+                unresolvedHistoryEntries++;
+                continue;
+            }
             if (!showMap.has(tmdbId)) showMap.set(tmdbId, []);
             showMap.get(tmdbId)!.push(entry);
         }
@@ -344,6 +363,8 @@ export async function triggerIncrementalSync(userId: number): Promise<void> {
         // the cursor to before the first failure — ensuring gaps are re-fetched
         // on the next incremental sync rather than silently dropped.
         let failedEntryMinWatchedAt: Date | null = null;
+        let historyIdentityConflicts = 0;
+        let hasInvalidFailedHistoryDate = false;
         await db
             .update(syncState)
             .set({ total: totalShows, updatedAt: new Date() })
@@ -356,6 +377,7 @@ export async function triggerIncrementalSync(userId: number): Promise<void> {
                     try {
                         const traktId = entries[0].show!.ids.trakt;
                         if (!traktId) {
+                            unresolvedHistoryEntries += entries.length;
                             console.warn(
                                 `[sync:incr] Missing Trakt id for tmdb ${tmdbId}, skipping`,
                             );
@@ -375,32 +397,30 @@ export async function triggerIncrementalSync(userId: number): Promise<void> {
                                 entry.episode!.number,
                                 userId,
                             );
-                            if (!ep) continue;
-                            // Use traktPlayId unique constraint for dedup
-                            const traktPlayId = String(entry.id);
-                            await db
-                                .insert(watchHistory)
-                                .values({
-                                    userId,
-                                    episodeId: ep.id,
-                                    watchedAt: new Date(entry.watched_at),
-                                    traktPlayId,
-                                })
-                                .onConflictDoUpdate({
-                                    target: watchHistory.traktPlayId,
-                                    set: {
-                                        episodeId: ep.id,
-                                        watchedAt: new Date(entry.watched_at),
-                                    },
-                                });
+                            if (!ep) {
+                                unresolvedHistoryEntries++;
+                                continue;
+                            }
+                            await upsertIncrementalTraktHistory({
+                                userId,
+                                mediaType: "episode",
+                                episodeId: ep.id,
+                                watchedAt: new Date(entry.watched_at),
+                                traktPlayId: String(entry.id),
+                            });
                         }
                         await recalcShowProgress(userId, showId);
                     } catch (e) {
                         console.error(`[sync:incr] Error on tmdb ${tmdbId}:`, toErrorMessage(e));
+                        if (e instanceof HistoryIdentityConflictError) historyIdentityConflicts++;
                         // Record the earliest watched_at of this failed show's entries
                         // so we can roll back the cursor to before this failure.
                         for (const entry of entries) {
                             const t = new Date(entry.watched_at);
+                            if (!Number.isFinite(t.getTime())) {
+                                hasInvalidFailedHistoryDate = true;
+                                continue;
+                            }
                             if (!failedEntryMinWatchedAt || t < failedEntryMinWatchedAt) {
                                 failedEntryMinWatchedAt = t;
                             }
@@ -433,7 +453,10 @@ export async function triggerIncrementalSync(userId: number): Promise<void> {
         const movieMap = new Map<number, typeof movieEntries>();
         for (const entry of movieEntries) {
             const traktId = entry.movie?.ids?.trakt;
-            if (!traktId) continue;
+            if (!traktId) {
+                unresolvedHistoryEntries++;
+                continue;
+            }
             if (!movieMap.has(traktId)) movieMap.set(traktId, []);
             movieMap.get(traktId)!.push(entry);
         }
@@ -533,27 +556,13 @@ export async function triggerIncrementalSync(userId: number): Promise<void> {
                             }
 
                             for (const entry of entries) {
-                                await db
-                                    .insert(watchHistory)
-                                    .values({
-                                        userId,
-                                        movieId,
-                                        episodeId: null,
-                                        mediaType: "movie",
-                                        watchedAt: new Date(entry.watched_at),
-                                        source: "trakt",
-                                        traktPlayId: String(entry.id),
-                                    })
-                                    .onConflictDoUpdate({
-                                        target: watchHistory.traktPlayId,
-                                        set: {
-                                            userId,
-                                            movieId,
-                                            mediaType: "movie",
-                                            watchedAt: new Date(entry.watched_at),
-                                            source: "trakt",
-                                        },
-                                    });
+                                await upsertIncrementalTraktHistory({
+                                    userId,
+                                    movieId,
+                                    mediaType: "movie",
+                                    watchedAt: new Date(entry.watched_at),
+                                    traktPlayId: String(entry.id),
+                                });
                             }
                             await recalcMovieProgress(userId, movieId);
                             console.log(`[sync:incr] Synced movie "${entries[0].movie?.title}"`);
@@ -562,10 +571,16 @@ export async function triggerIncrementalSync(userId: number): Promise<void> {
                                 `[sync:incr] Error on movie trakt:${movieTraktId}:`,
                                 toErrorMessage(e),
                             );
+                            if (e instanceof HistoryIdentityConflictError)
+                                historyIdentityConflicts++;
                             // Mirror the show-loop cursor-rollback logic: record the earliest
                             // failed watched_at so the next incremental sync re-fetches the gap.
                             for (const entry of entries) {
                                 const t = new Date(entry.watched_at);
+                                if (!Number.isFinite(t.getTime())) {
+                                    hasInvalidFailedHistoryDate = true;
+                                    continue;
+                                }
                                 if (!failedEntryMinWatchedAt || t < failedEntryMinWatchedAt) {
                                     failedEntryMinWatchedAt = t;
                                 }
@@ -598,27 +613,33 @@ export async function triggerIncrementalSync(userId: number): Promise<void> {
             console.error("[sync:incr] Ratings sync failed:", toErrorMessage(e));
         }
 
-        // ── Incremental collection (add-only local archive) ───────────────────
-        try {
-            await db
-                .update(syncState)
-                .set({ currentShow: "Syncing collection…", updatedAt: new Date() })
-                .where(eq(syncState.userId, userId));
-            await syncUserCollection(userId);
-        } catch (e) {
-            console.error("[sync:incr] Collection sync failed:", toErrorMessage(e));
-        }
+        // Jellyfin Collection synchronization is deliberately independent from Trakt incremental sync.
 
         // Conservative cursor advance: if any show failed, roll back the cursor
         // to 1 second before the earliest failed entry so the next incremental
         // sync re-fetches that window and fills the gap automatically.
         // If everything succeeded, advance to now as usual.
         const earliestFailedWatchedAt = failedEntryMinWatchedAt as Date | null;
-        const newLastSyncAt = earliestFailedWatchedAt
-            ? new Date(earliestFailedWatchedAt.getTime() - 1000)
-            : new Date();
+        // An invalid failed date cannot be positioned in the remote window, even
+        // if other failures have valid dates. Preserve the old cursor (including null).
+        let newLastSyncAt = hasInvalidFailedHistoryDate
+            ? (state?.lastSyncAt ?? null)
+            : earliestFailedWatchedAt
+              ? new Date(earliestFailedWatchedAt.getTime() - 1000)
+              : historyIdentityConflicts > 0
+                ? (state?.lastSyncAt ?? null)
+                : new Date();
 
-        if (earliestFailedWatchedAt) {
+        // Unresolved entries have no safe watermark. Preserve the previous cursor
+        // without weakening an earlier rollback for another failed group.
+        if (unresolvedHistoryEntries > 0) {
+            const previousCursor = state?.lastSyncAt ?? null;
+            if (!previousCursor || !newLastSyncAt || newLastSyncAt > previousCursor) {
+                newLastSyncAt = previousCursor;
+            }
+        }
+
+        if (earliestFailedWatchedAt && newLastSyncAt) {
             console.log(
                 `[sync:incr] ${processed - (totalShows - 1)} show(s) failed — rolling cursor back to ${newLastSyncAt.toISOString()} to re-fetch gaps next run`,
             );
@@ -627,7 +648,19 @@ export async function triggerIncrementalSync(userId: number): Promise<void> {
         await db
             .update(syncState)
             .set({
-                status: "completed",
+                status:
+                    historyIdentityConflicts > 0 ||
+                    hasInvalidFailedHistoryDate ||
+                    unresolvedHistoryEntries > 0
+                        ? "error"
+                        : "completed",
+                error: hasInvalidFailedHistoryDate
+                    ? "Invalid watched_at in failed history; previous cursor retained for retry"
+                    : unresolvedHistoryEntries > 0
+                      ? `${unresolvedHistoryEntries} unresolved history entries; cursor not advanced for retry`
+                      : historyIdentityConflicts > 0
+                        ? `${historyIdentityConflicts} unresolved history identity conflict(s); cursor retained for retry`
+                        : undefined,
                 lastSyncAt: newLastSyncAt,
                 currentShow: null,
                 updatedAt: new Date(),
@@ -1198,7 +1231,6 @@ async function syncEpisodeProgress(
     tmdbId: number,
     progress: TraktShowProgress,
 ): Promise<void> {
-    const db = getDb();
     for (const season of progress.seasons || []) {
         for (const ep of season.episodes || []) {
             if (!ep.completed || !ep.last_watched_at) continue;
@@ -1210,26 +1242,7 @@ async function syncEpisodeProgress(
                 userId,
             );
             if (!episode) continue;
-            const watchedAt = new Date(ep.last_watched_at);
-            // Check if this exact record already exists
-            const [existing] = await db
-                .select()
-                .from(watchHistory)
-                .where(
-                    and(
-                        eq(watchHistory.userId, userId),
-                        eq(watchHistory.episodeId, episode.id),
-                        eq(watchHistory.watchedAt, watchedAt),
-                    ),
-                );
-            if (!existing) {
-                await db.insert(watchHistory).values({
-                    userId,
-                    episodeId: episode.id,
-                    watchedAt,
-                    traktPlayId: null,
-                });
-            }
+            await recordTraktEpisodeProgress(userId, episode.id, new Date(ep.last_watched_at));
         }
     }
 }
@@ -1449,7 +1462,7 @@ export async function recalcMovieProgress(userId: number, movieId: number): Prom
     const [{ count, lastWatched }] = await db
         .select({
             count: sql<number>`count(distinct (${watchHistory.movieId}, ${watchHistory.watchedAt}, ${watchHistory.source}))`,
-            lastWatched: sql<Date | null>`max(watched_at)`,
+            lastWatched: sql<Date | null>`max(watched_at)`.mapWith(watchHistory.watchedAt),
         })
         .from(watchHistory)
         .where(
@@ -2275,6 +2288,700 @@ export async function syncUserCollection(userId: number): Promise<number> {
     }
 
     return synced;
+}
+
+export interface JellyfinCollectionSyncResult {
+    added: number;
+    updated: number;
+    skipped: number;
+    configured: boolean;
+}
+
+type CollectionSpecs = {
+    mediaFormat: string | null;
+    resolution: string | null;
+    hdr: string | null;
+    audio: string | null;
+    audioChannels: string | null;
+};
+
+function normalizeMediaFormat(container: string | undefined): string | null {
+    switch (container?.trim().toLowerCase()) {
+        case "bluray":
+        case "blu-ray":
+        case "bd":
+            return "blu-ray";
+        case "dvd":
+        case "vhs":
+        case "betamax":
+        case "vcd":
+        case "laserdisc":
+            return container.trim().toLowerCase();
+        default:
+            return container ? "digital" : null;
+    }
+}
+
+function normalizeResolution(height: number | undefined): string | null {
+    if (!height || height <= 0) return null;
+    if (height >= 2160) return "uhd_4k";
+    if (height >= 1080) return "hd_1080p";
+    if (height >= 720) return "hd_720p";
+    if (height >= 576) return "sd_576p";
+    if (height >= 480) return "sd_480p";
+    return null;
+}
+
+function normalizeHdr(range: string | undefined): string | null {
+    const value = range?.toLowerCase().replace(/[ _-]/g, "");
+    if (!value || value === "sdr") return null;
+    if (value.includes("dolbyvision") || value.includes("dovi")) return "dolby_vision";
+    if (value.includes("hdr10plus")) return "hdr10_plus";
+    if (value.includes("hdr10")) return "hdr10";
+    if (value.includes("hlg")) return "hlg";
+    return null;
+}
+
+function normalizeAudio(codec: string | undefined, layout: string | undefined): string | null {
+    const normalizedCodec = codec?.toLowerCase().replace(/[ .-]/g, "");
+    const normalizedLayout = layout?.toLowerCase().replace(/[ _-]/g, "");
+    if (normalizedLayout?.includes("atmos")) return "dolby_atmos";
+    if (normalizedLayout?.includes("dtsx")) return "dts_x";
+    switch (normalizedCodec) {
+        case "truehd":
+            return "dolby_truehd";
+        case "dtsma":
+        case "dtsmasteraudio":
+            return "dts_ma";
+        case "dtshd":
+        case "dtshra":
+            return "dts_hra";
+        case "dts":
+            return "dts";
+        case "eac3":
+        case "ddplus":
+            return "dd_plus";
+        case "ac3":
+        case "dd":
+            return "dolby_digital";
+        case "aac":
+        case "flac":
+        case "opus":
+        case "mp3":
+        case "vorbis":
+        case "pcm":
+            return normalizedCodec;
+        default:
+            return null;
+    }
+}
+
+function normalizeAudioChannels(channels: number | undefined): string | null {
+    if (!channels || channels <= 0) return null;
+    if (channels >= 10) return "9.1";
+    if (channels >= 8) return "7.1";
+    if (channels >= 6) return "5.1";
+    if (channels >= 2) return "stereo";
+    return "mono";
+}
+
+export function jellyfinCollectionSpecs(item: JellyfinCollectionItem): CollectionSpecs {
+    const source =
+        item.mediaSources.find((candidate) =>
+            candidate.mediaStreams?.some((stream) => stream.type?.toLowerCase() === "video"),
+        ) ?? item.mediaSources[0];
+    const streams = source?.mediaStreams ?? [];
+    const video = streams.find((stream) => stream.type?.toLowerCase() === "video");
+    const audio = streams.find((stream) => stream.type?.toLowerCase() === "audio");
+    return {
+        mediaFormat: normalizeMediaFormat(source?.container),
+        resolution: normalizeResolution(video?.height),
+        hdr: normalizeHdr(video?.videoRangeType ?? video?.videoRange),
+        audio: normalizeAudio(audio?.codec, audio?.channelLayout),
+        audioChannels: normalizeAudioChannels(audio?.channels),
+    };
+}
+
+function mergeCollectionSpecs(first: CollectionSpecs, next: CollectionSpecs): CollectionSpecs {
+    return {
+        mediaFormat: first.mediaFormat ?? next.mediaFormat,
+        resolution: first.resolution ?? next.resolution,
+        hdr: first.hdr ?? next.hdr,
+        audio: first.audio ?? next.audio,
+        audioChannels: first.audioChannels ?? next.audioChannels,
+    };
+}
+
+function fillCollectionGaps(
+    existing: {
+        mediaFormat: string | null;
+        resolution: string | null;
+        hdr: string | null;
+        audio: string | null;
+        audioChannels: string | null;
+        collectedAt: Date | null;
+    },
+    specs: CollectionSpecs,
+    collectedAt: Date | null,
+    now: Date,
+) {
+    const patch = {
+        mediaFormat: existing.mediaFormat ?? specs.mediaFormat,
+        resolution: existing.resolution ?? specs.resolution,
+        hdr: existing.hdr ?? specs.hdr,
+        audio: existing.audio ?? specs.audio,
+        audioChannels: existing.audioChannels ?? specs.audioChannels,
+        collectedAt: existing.collectedAt ?? collectedAt,
+    };
+    const changed =
+        patch.mediaFormat !== existing.mediaFormat ||
+        patch.resolution !== existing.resolution ||
+        patch.hdr !== existing.hdr ||
+        patch.audio !== existing.audio ||
+        patch.audioChannels !== existing.audioChannels ||
+        patch.collectedAt !== existing.collectedAt;
+    return changed ? { ...patch, updatedAt: now } : null;
+}
+
+function collectionTranslation(
+    translations:
+        | Array<{ iso_639_1: string; data: { name?: string; title?: string; overview?: string } }>
+        | undefined,
+    field: "name" | "title" | "overview",
+): string | null {
+    const chinese = translations?.find((entry) => entry.iso_639_1 === "zh" && entry.data[field]);
+    return chinese?.data[field] ?? null;
+}
+
+type PreparedCollectionMetadata = {
+    shows: Map<number, TmdbShow>;
+    seasons: Map<string, TmdbSeason>;
+    movies: Map<number, TmdbMovie>;
+};
+
+async function prepareJellyfinCollectionMetadata(
+    userId: number,
+    inventory: Awaited<ReturnType<typeof fetchJellyfinCollectionInventory>>,
+): Promise<PreparedCollectionMetadata> {
+    const db = getDb();
+    const seriesIds = [...new Set(inventory.seriesTmdbByJellyfinId.values())];
+    const movieIds = [
+        ...new Set(inventory.movies.flatMap((item) => (item.tmdbId ? [item.tmdbId] : []))),
+    ];
+    const [knownShows, knownMovies] = await Promise.all([
+        seriesIds.length
+            ? db
+                  .select({ id: shows.id, tmdbId: shows.tmdbId })
+                  .from(shows)
+                  .where(inArray(shows.tmdbId, seriesIds))
+            : Promise.resolve([]),
+        movieIds.length
+            ? db
+                  .select({ tmdbId: movies.tmdbId })
+                  .from(movies)
+                  .where(inArray(movies.tmdbId, movieIds))
+            : Promise.resolve([]),
+    ]);
+    const existingShows = new Map(knownShows.map((row) => [row.tmdbId, row.id]));
+    const existingMovies = new Set(knownMovies.map((row) => row.tmdbId));
+    const knownEpisodes = knownShows.length
+        ? await db
+              .select({
+                  showId: episodes.showId,
+                  seasonNumber: episodes.seasonNumber,
+                  episodeNumber: episodes.episodeNumber,
+              })
+              .from(episodes)
+              .where(
+                  inArray(
+                      episodes.showId,
+                      knownShows.map((show) => show.id),
+                  ),
+              )
+        : [];
+    const existingEpisodes = new Set(
+        knownEpisodes.map((row) => `${row.showId}:${row.seasonNumber}:${row.episodeNumber}`),
+    );
+    const wantedSeasons = new Map<
+        string,
+        { tmdbId: number; season: number; numbers: Set<number> }
+    >();
+    for (const item of inventory.episodes) {
+        const tmdbId = item.seriesId
+            ? inventory.seriesTmdbByJellyfinId.get(item.seriesId)
+            : undefined;
+        if (!tmdbId || item.seasonNumber === null || item.episodeNumber === null) continue;
+        const showId = existingShows.get(tmdbId);
+        if (showId && existingEpisodes.has(`${showId}:${item.seasonNumber}:${item.episodeNumber}`))
+            continue;
+        const key = `${tmdbId}:${item.seasonNumber}`;
+        if (!wantedSeasons.has(key))
+            wantedSeasons.set(key, { tmdbId, season: item.seasonNumber, numbers: new Set() });
+        wantedSeasons.get(key)!.numbers.add(item.episodeNumber);
+    }
+
+    const prepared: PreparedCollectionMetadata = {
+        shows: new Map(),
+        seasons: new Map(),
+        movies: new Map(),
+    };
+    const limit = pLimit(3);
+    await Promise.all([
+        ...seriesIds
+            .filter((id) => !existingShows.has(id))
+            .map((id) =>
+                limit(async () => {
+                    try {
+                        const show = await getTmdbShow(id, undefined, userId);
+                        if (show.id === id && show.name) prepared.shows.set(id, show);
+                    } catch (error) {
+                        console.warn(
+                            `[sync:collection:jellyfin] TMDB show ${id} unavailable:`,
+                            toErrorMessage(error),
+                        );
+                    }
+                }),
+            ),
+        ...movieIds
+            .filter((id) => !existingMovies.has(id))
+            .map((id) =>
+                limit(async () => {
+                    try {
+                        const movie = await getTmdbMovie(id, userId);
+                        if (movie.id === id && movie.title) prepared.movies.set(id, movie);
+                    } catch (error) {
+                        console.warn(
+                            `[sync:collection:jellyfin] TMDB movie ${id} unavailable:`,
+                            toErrorMessage(error),
+                        );
+                    }
+                }),
+            ),
+        ...[...wantedSeasons.entries()].map(([key, target]) =>
+            limit(async () => {
+                try {
+                    const season = await getTmdbSeason(
+                        target.tmdbId,
+                        target.season,
+                        undefined,
+                        userId,
+                    );
+                    if (
+                        season.season_number === target.season &&
+                        [...target.numbers].some((number) =>
+                            season.episodes?.some(
+                                (episode) =>
+                                    episode.episode_number === number &&
+                                    Number.isInteger(episode.id) &&
+                                    episode.id > 0,
+                            ),
+                        )
+                    ) {
+                        prepared.seasons.set(key, season);
+                    }
+                } catch (error) {
+                    console.warn(
+                        `[sync:collection:jellyfin] TMDB season ${key} unavailable:`,
+                        toErrorMessage(error),
+                    );
+                }
+            }),
+        ),
+    ]);
+    return prepared;
+}
+
+export async function syncCollectionFromJellyfin(
+    userId: number,
+): Promise<JellyfinCollectionSyncResult> {
+    const db = getDb();
+    const [settings] = await db
+        .select({
+            jellyfinUrl: userSettings.jellyfinUrl,
+            jellyfinApiKey: userSettings.jellyfinApiKey,
+        })
+        .from(userSettings)
+        .where(eq(userSettings.userId, userId))
+        .limit(1);
+    if (!settings?.jellyfinUrl || !settings.jellyfinApiKey) {
+        return { added: 0, updated: 0, skipped: 0, configured: false };
+    }
+
+    let apiKey: string;
+    try {
+        apiKey = decryptToken(settings.jellyfinApiKey, resolveApiSecret());
+    } catch {
+        console.warn(
+            `[sync:collection:jellyfin] Cannot decrypt Jellyfin API key for user ${userId}`,
+        );
+        return { added: 0, updated: 0, skipped: 0, configured: false };
+    }
+
+    const inventory = await fetchJellyfinCollectionInventory({ url: settings.jellyfinUrl, apiKey });
+    const prepared = await prepareJellyfinCollectionMetadata(userId, inventory);
+    return db.transaction(async (db) => {
+        await db.execute(sql`SELECT pg_advisory_xact_lock(153193421, ${userId})`);
+        const now = new Date();
+        let added = 0;
+        let updated = 0;
+        let skipped = 0;
+
+        for (const [tmdbId, show] of prepared.shows) {
+            if (![...prepared.seasons.keys()].some((key) => key.startsWith(`${tmdbId}:`))) continue;
+            await db
+                .insert(shows)
+                .values({
+                    tmdbId,
+                    title: show.name,
+                    originalName: show.original_name || show.name,
+                    originalLanguage: show.original_language || null,
+                    translatedName: collectionTranslation(show.translations?.translations, "name"),
+                    translatedOverview: collectionTranslation(
+                        show.translations?.translations,
+                        "overview",
+                    ),
+                    overview: show.overview || null,
+                    status: show.status?.toLowerCase() || "unknown",
+                    firstAired: show.first_air_date || null,
+                    network: show.networks?.[0]?.name ?? null,
+                    genres: show.genres?.map((genre) => genre.name) ?? [],
+                    posterPath: show.poster_path ?? null,
+                    backdropPath: show.backdrop_path ?? null,
+                    totalEpisodes: show.number_of_episodes ?? 0,
+                    totalSeasons: show.number_of_seasons ?? 0,
+                    imdbId: show.external_ids?.imdb_id ?? null,
+                    tvdbId: show.external_ids?.tvdb_id ?? null,
+                    lastSyncedAt: now,
+                })
+                .onConflictDoNothing();
+        }
+        for (const [tmdbId, movie] of prepared.movies) {
+            await db
+                .insert(movies)
+                .values({
+                    tmdbId,
+                    title: movie.title,
+                    overview: movie.overview ?? null,
+                    releaseDate: movie.release_date ?? null,
+                    runtime: movie.runtime ?? null,
+                    posterPath: movie.poster_path ?? null,
+                    backdropPath: movie.backdrop_path ?? null,
+                    imdbId: movie.imdb_id ?? null,
+                    genres: movie.genres?.map((genre) => genre.name) ?? [],
+                    lastSyncedAt: now,
+                })
+                .onConflictDoNothing();
+        }
+
+        const showTmdbIds = Array.from(new Set(inventory.seriesTmdbByJellyfinId.values()));
+        const localShows = showTmdbIds.length
+            ? await db
+                  .select({ id: shows.id, tmdbId: shows.tmdbId })
+                  .from(shows)
+                  .where(inArray(shows.tmdbId, showTmdbIds))
+            : [];
+        const localShowIdByTmdb = new Map(localShows.map((show) => [show.tmdbId, show.id]));
+        const inventoryEpisodeKeys = new Set(
+            inventory.episodes.flatMap((item) => {
+                const tmdbId = item.seriesId
+                    ? inventory.seriesTmdbByJellyfinId.get(item.seriesId)
+                    : undefined;
+                return tmdbId && item.seasonNumber !== null && item.episodeNumber !== null
+                    ? [`${tmdbId}:${item.seasonNumber}:${item.episodeNumber}`]
+                    : [];
+            }),
+        );
+        for (const [key, season] of prepared.seasons) {
+            const separator = key.lastIndexOf(":");
+            const tmdbId = Number(key.slice(0, separator));
+            const showId = localShowIdByTmdb.get(tmdbId);
+            if (!showId) continue;
+            const seasonNumber = season.season_number;
+            const collectedEpisodes = season.episodes.filter(
+                (episode) =>
+                    Number.isInteger(episode.id) &&
+                    episode.id > 0 &&
+                    Number.isInteger(episode.episode_number) &&
+                    episode.episode_number >= 0 &&
+                    inventoryEpisodeKeys.has(`${tmdbId}:${seasonNumber}:${episode.episode_number}`),
+            );
+            if (collectedEpisodes.length === 0) continue;
+            await db
+                .insert(seasons)
+                .values({
+                    showId,
+                    seasonNumber,
+                    episodeCount: season.episodes.length,
+                    airDate: season.episodes[0]?.air_date ?? null,
+                })
+                .onConflictDoNothing();
+            const [localSeason] = await db
+                .select({ id: seasons.id })
+                .from(seasons)
+                .where(and(eq(seasons.showId, showId), eq(seasons.seasonNumber, seasonNumber)))
+                .limit(1);
+            for (const episode of collectedEpisodes) {
+                await db
+                    .insert(episodes)
+                    .values({
+                        showId,
+                        seasonId: localSeason?.id ?? null,
+                        seasonNumber,
+                        episodeNumber: episode.episode_number,
+                        title: episode.name || null,
+                        overview: episode.overview || null,
+                        runtime: episode.runtime ?? null,
+                        airDate: episode.air_date ?? null,
+                        stillPath: episode.still_path ?? null,
+                        tmdbId: episode.id,
+                    })
+                    .onConflictDoNothing();
+            }
+        }
+
+        const movieTmdbIds = Array.from(
+            new Set(inventory.movies.flatMap((movie) => (movie.tmdbId ? [movie.tmdbId] : []))),
+        );
+        const localMovies = movieTmdbIds.length
+            ? await db
+                  .select({ id: movies.id, tmdbId: movies.tmdbId })
+                  .from(movies)
+                  .where(inArray(movies.tmdbId, movieTmdbIds))
+            : [];
+        const localMovieIdByTmdb = new Map(localMovies.map((movie) => [movie.tmdbId, movie.id]));
+
+        const localEpisodes = localShows.length
+            ? await db
+                  .select({
+                      id: episodes.id,
+                      showId: episodes.showId,
+                      tmdbId: episodes.tmdbId,
+                      seasonNumber: episodes.seasonNumber,
+                      episodeNumber: episodes.episodeNumber,
+                  })
+                  .from(episodes)
+                  .where(
+                      inArray(
+                          episodes.showId,
+                          localShows.map((show) => show.id),
+                      ),
+                  )
+            : [];
+        const localEpisodeIds = new Set(
+            localEpisodes.map(
+                (episode) => `${episode.showId}:${episode.seasonNumber}:${episode.episodeNumber}`,
+            ),
+        );
+        const episodeByTmdb = new Map<string, { season: number; episode: number } | null>();
+        for (const episode of localEpisodes) {
+            if (!episode.tmdbId) continue;
+            const key = `${episode.showId}:${episode.tmdbId}`;
+            episodeByTmdb.set(
+                key,
+                episodeByTmdb.has(key)
+                    ? null
+                    : { season: episode.seasonNumber, episode: episode.episodeNumber },
+            );
+        }
+        const resolveEpisode = (item: JellyfinCollectionItem) => {
+            const tmdbId = item.seriesId
+                ? inventory.seriesTmdbByJellyfinId.get(item.seriesId)
+                : undefined;
+            const showId = tmdbId ? localShowIdByTmdb.get(tmdbId) : undefined;
+            if (!showId) return null;
+            if (item.seasonNumber !== null && item.episodeNumber !== null) {
+                return localEpisodeIds.has(`${showId}:${item.seasonNumber}:${item.episodeNumber}`)
+                    ? { showId, season: item.seasonNumber, episode: item.episodeNumber }
+                    : null;
+            }
+            const match = item.tmdbId ? episodeByTmdb.get(`${showId}:${item.tmdbId}`) : null;
+            return match ? { showId, ...match } : null;
+        };
+        const showHeaders = new Map<number, { specs: CollectionSpecs; collectedAt: Date | null }>();
+        for (const item of inventory.episodes) {
+            const resolved = resolveEpisode(item);
+            if (!resolved) continue;
+            const prior = showHeaders.get(resolved.showId);
+            const specs = jellyfinCollectionSpecs(item);
+            showHeaders.set(resolved.showId, {
+                specs: prior ? mergeCollectionSpecs(prior.specs, specs) : specs,
+                collectedAt: prior?.collectedAt ?? item.dateCreated,
+            });
+        }
+
+        for (const [showId, header] of showHeaders) {
+            const [existing] = await db
+                .select({
+                    id: userCollection.id,
+                    mediaFormat: userCollection.mediaFormat,
+                    resolution: userCollection.resolution,
+                    hdr: userCollection.hdr,
+                    audio: userCollection.audio,
+                    audioChannels: userCollection.audioChannels,
+                    collectedAt: userCollection.collectedAt,
+                })
+                .from(userCollection)
+                .where(
+                    and(
+                        eq(userCollection.userId, userId),
+                        eq(userCollection.showId, showId),
+                        isNull(userCollection.season),
+                        isNull(userCollection.episode),
+                    ),
+                )
+                .limit(1);
+            if (!existing) {
+                await db.insert(userCollection).values({
+                    userId,
+                    mediaType: "show",
+                    showId,
+                    ...header.specs,
+                    collectedAt: header.collectedAt,
+                    updatedAt: now,
+                    createdAt: now,
+                });
+                added++;
+            } else {
+                const patch = fillCollectionGaps(existing, header.specs, header.collectedAt, now);
+                if (patch) {
+                    await db
+                        .update(userCollection)
+                        .set(patch)
+                        .where(eq(userCollection.id, existing.id));
+                    updated++;
+                }
+            }
+        }
+
+        const episodeEntries = new Map<
+            string,
+            {
+                showId: number;
+                season: number;
+                episode: number;
+                specs: CollectionSpecs;
+                collectedAt: Date | null;
+            }
+        >();
+        for (const item of inventory.episodes) {
+            const resolved = resolveEpisode(item);
+            if (!resolved) {
+                skipped++;
+                continue;
+            }
+            const episodeKey = `${resolved.showId}:${resolved.season}:${resolved.episode}`;
+            const prior = episodeEntries.get(episodeKey);
+            const specs = jellyfinCollectionSpecs(item);
+            episodeEntries.set(episodeKey, {
+                showId: resolved.showId,
+                season: resolved.season,
+                episode: resolved.episode,
+                specs: prior ? mergeCollectionSpecs(prior.specs, specs) : specs,
+                collectedAt: prior?.collectedAt ?? item.dateCreated,
+            });
+        }
+        for (const entry of episodeEntries.values()) {
+            const [existing] = await db
+                .select({
+                    id: userCollection.id,
+                    mediaFormat: userCollection.mediaFormat,
+                    resolution: userCollection.resolution,
+                    hdr: userCollection.hdr,
+                    audio: userCollection.audio,
+                    audioChannels: userCollection.audioChannels,
+                    collectedAt: userCollection.collectedAt,
+                })
+                .from(userCollection)
+                .where(
+                    and(
+                        eq(userCollection.userId, userId),
+                        eq(userCollection.showId, entry.showId),
+                        eq(userCollection.season, entry.season),
+                        eq(userCollection.episode, entry.episode),
+                    ),
+                )
+                .limit(1);
+            if (!existing) {
+                await db.insert(userCollection).values({
+                    userId,
+                    mediaType: "episode",
+                    showId: entry.showId,
+                    season: entry.season,
+                    episode: entry.episode,
+                    ...entry.specs,
+                    collectedAt: entry.collectedAt,
+                    updatedAt: now,
+                    createdAt: now,
+                });
+                added++;
+            } else {
+                const patch = fillCollectionGaps(existing, entry.specs, entry.collectedAt, now);
+                if (patch) {
+                    await db
+                        .update(userCollection)
+                        .set(patch)
+                        .where(eq(userCollection.id, existing.id));
+                    updated++;
+                }
+            }
+        }
+
+        const movieEntries = new Map<
+            number,
+            { specs: CollectionSpecs; collectedAt: Date | null }
+        >();
+        for (const item of inventory.movies) {
+            const movieId = item.tmdbId ? localMovieIdByTmdb.get(item.tmdbId) : undefined;
+            if (!movieId) {
+                skipped++;
+                continue;
+            }
+            const prior = movieEntries.get(movieId);
+            const specs = jellyfinCollectionSpecs(item);
+            movieEntries.set(movieId, {
+                specs: prior ? mergeCollectionSpecs(prior.specs, specs) : specs,
+                collectedAt: prior?.collectedAt ?? item.dateCreated,
+            });
+        }
+        for (const [movieId, entry] of movieEntries) {
+            const [existing] = await db
+                .select({
+                    id: userCollection.id,
+                    mediaFormat: userCollection.mediaFormat,
+                    resolution: userCollection.resolution,
+                    hdr: userCollection.hdr,
+                    audio: userCollection.audio,
+                    audioChannels: userCollection.audioChannels,
+                    collectedAt: userCollection.collectedAt,
+                })
+                .from(userCollection)
+                .where(and(eq(userCollection.userId, userId), eq(userCollection.movieId, movieId)))
+                .limit(1);
+            if (!existing) {
+                await db.insert(userCollection).values({
+                    userId,
+                    mediaType: "movie",
+                    movieId,
+                    ...entry.specs,
+                    collectedAt: entry.collectedAt,
+                    updatedAt: now,
+                    createdAt: now,
+                });
+                added++;
+            } else {
+                const patch = fillCollectionGaps(existing, entry.specs, entry.collectedAt, now);
+                if (patch) {
+                    await db
+                        .update(userCollection)
+                        .set(patch)
+                        .where(eq(userCollection.id, existing.id));
+                    updated++;
+                }
+            }
+        }
+
+        return { added, updated, skipped, configured: true };
+    });
 }
 
 // ─── Startup cleanup ──────────────────────────────────────────────────────────

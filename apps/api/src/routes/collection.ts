@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { getDb, userCollection, shows, movies } from "@trakt-dashboard/db";
 import { eq, and, isNull, isNotNull, asc, or } from "drizzle-orm";
 import { getTraktClient } from "../services/trakt.js";
-import { syncUserCollection } from "../services/sync.js";
+import { syncCollectionFromJellyfin, syncUserCollection } from "../services/sync.js";
 import { apiOk } from "../lib/response.js";
 import type {
     UserCollectionItem,
@@ -173,8 +173,28 @@ collectionRoutes.get("/check", async (c) => {
     return c.json({ inCollection: !!row });
 });
 
-// POST /api/collection/sync — pull all from Trakt → upsert local DB (add-only archive)
+// POST /api/collection/sync — Jellyfin → local add-only archive
 collectionRoutes.post("/sync", async (c) => {
+    const userId = c.get("userId");
+    try {
+        const result = await syncCollectionFromJellyfin(userId);
+        if (!result.configured) {
+            return c.json(
+                {
+                    ok: false,
+                    error: "Jellyfin is not configured or its API key needs to be entered again",
+                },
+                409,
+            );
+        }
+        return c.json({ ok: true, ...result });
+    } catch (err) {
+        return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+});
+
+// POST /api/collection/sync/trakt — legacy one-way import, never used by the default UI
+collectionRoutes.post("/sync/trakt", async (c) => {
     const userId = c.get("userId");
     try {
         const synced = await syncUserCollection(userId);
@@ -394,13 +414,12 @@ collectionRoutes.post("/prune-remote", async (c) => {
     return apiOk(c, { freed, currentCount, targetCount, partialError });
 });
 
-// DELETE /api/collection/:id — remove single item from local collection AND Trakt
+// DELETE /api/collection/:id — remove a single item from the local archive
 collectionRoutes.delete("/:id", async (c) => {
     const userId = c.get("userId");
     const id = Number(c.req.param("id"));
     if (!Number.isFinite(id)) return c.json({ error: "Invalid id" }, 400);
     const db = getDb();
-    const trakt = getTraktClient();
 
     const [item] = await db
         .select()
@@ -409,42 +428,7 @@ collectionRoutes.delete("/:id", async (c) => {
         .limit(1);
     if (!item) return c.json({ error: "Not found" }, 404);
 
-    // Local→Trakt deletion propagation (本地删→删远端). Best-effort: ANY Trakt failure
-    // (including network errors, not just TraktApiError) must not block the local delete,
-    // since the local archive is the source of truth.
-    // Only propagate show-level rows to Trakt — episode-level rows (season/episode non-null)
-    // would incorrectly remove the entire show if passed to removeCollectionShows.
-    try {
-        if (item.showId && item.season === null && item.episode === null) {
-            const [row] = await db
-                .select({ traktId: shows.traktId, tmdbId: shows.tmdbId })
-                .from(shows)
-                .where(eq(shows.id, item.showId))
-                .limit(1);
-            const ids = {
-                ...(row?.traktId ? { trakt: row.traktId } : {}),
-                ...(row?.tmdbId ? { tmdb: row.tmdbId } : {}),
-            };
-            if (Object.keys(ids).length > 0) await trakt.removeCollectionShows(userId, [{ ids }]);
-        } else if (item.movieId) {
-            const [row] = await db
-                .select({ traktId: movies.traktId, tmdbId: movies.tmdbId })
-                .from(movies)
-                .where(eq(movies.id, item.movieId))
-                .limit(1);
-            const ids = {
-                ...(row?.traktId ? { trakt: row.traktId } : {}),
-                ...(row?.tmdbId ? { tmdb: row.tmdbId } : {}),
-            };
-            if (Object.keys(ids).length > 0) await trakt.removeCollectionMovies(userId, [{ ids }]);
-        }
-    } catch (err) {
-        console.warn(
-            "[collection] Trakt remove failed, deleting locally only:",
-            (err as Error).message,
-        );
-    }
-
+    // Local Collection is the source of truth and must never write to the capped Trakt Collection.
     await db
         .delete(userCollection)
         .where(and(eq(userCollection.id, id), eq(userCollection.userId, userId)));

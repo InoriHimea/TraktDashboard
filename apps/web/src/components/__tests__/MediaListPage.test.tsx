@@ -1,5 +1,5 @@
 import { render, screen, fireEvent } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Tv2, Film } from "lucide-react";
 import { MediaListPage, type MediaFilterOption } from "../MediaListPage";
 
@@ -114,5 +114,69 @@ describe("MediaListPage", () => {
         input.focus();
         fireEvent.keyDown(window, { key: "Escape" });
         expect(onSearchChange).toHaveBeenCalledWith("");
+    });
+});
+
+// 本次 followup 新增：保留真实 effect 回调，以可控 observer 投递相交/已排队通知。
+function followupObservers() {
+    const instances: Array<{
+        fire: (intersecting: boolean) => void;
+        disconnect: ReturnType<typeof vi.fn>;
+    }> = [];
+    class Observer {
+        observe = vi.fn();
+        disconnect = vi.fn();
+        constructor(callback: IntersectionObserverCallback) {
+            instances.push({
+                fire: (isIntersecting) =>
+                    callback(
+                        [{ isIntersecting } as IntersectionObserverEntry],
+                        this as unknown as IntersectionObserver,
+                    ),
+                disconnect: this.disconnect,
+            });
+        }
+    }
+    vi.stubGlobal("IntersectionObserver", Observer);
+    return instances;
+}
+
+describe("followup observer", () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("hasMore=false 不触发已排队回调且卸载 disconnect", () => {
+        const observers = followupObservers(),
+            onLoadMore = vi.fn();
+        const props = baseProps({ items: ["one"], hasMore: true, onLoadMore });
+        const view = render(<MediaListPage {...props} />);
+        expect(observers).toHaveLength(1);
+        observers[0].fire(false);
+        expect(onLoadMore).not.toHaveBeenCalled();
+        observers[0].fire(true);
+        expect(onLoadMore).toHaveBeenCalledTimes(1);
+        view.rerender(<MediaListPage {...props} hasMore={false} />);
+        expect(observers[0].disconnect).toHaveBeenCalledTimes(1);
+        observers[0].fire(true);
+        expect(onLoadMore).toHaveBeenCalledTimes(1);
+        expect(observers).toHaveLength(1);
+        view.rerender(<MediaListPage {...props} />);
+        expect(observers).toHaveLength(2);
+        view.unmount();
+        expect(observers[1].disconnect).toHaveBeenCalledTimes(1);
+    });
+
+    it("加载中不创建新 observer 且不触发已排队回调", () => {
+        const observers = followupObservers(),
+            onLoadMore = vi.fn();
+        const props = baseProps({ items: ["one"], hasMore: true, onLoadMore });
+        const view = render(<MediaListPage {...props} />);
+        expect(observers).toHaveLength(1);
+        view.rerender(<MediaListPage {...props} isLoadingMore />);
+        // 实际调用 effect 创建的回调，而不是仅断言 isLoadingMore 这个 mock 字段。
+        for (const observer of observers) observer.fire(true);
+        expect(onLoadMore).not.toHaveBeenCalled();
+        expect(observers).toHaveLength(1);
+        expect(observers[0].disconnect).toHaveBeenCalledTimes(1);
+        view.unmount();
     });
 });

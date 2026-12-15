@@ -6,13 +6,24 @@ import { getDb, users, syncState } from "@trakt-dashboard/db";
 import { eq } from "drizzle-orm";
 import { signToken, verifyToken } from "../middleware/auth.js";
 import { triggerFullSync } from "../services/sync.js";
-import { registerUserSyncJob } from "../jobs/scheduler.js";
+import { registerUserSyncJob, registerUserJellyfinCollectionJob } from "../jobs/scheduler.js";
 import { apiError } from "../lib/response.js";
 import { encryptToken } from "../lib/encrypt.js";
 import { resolveApiSecret } from "../lib/secret.js";
 import { hashPassword, verifyPassword } from "../lib/password.js";
 
 export const authRoutes = new Hono();
+
+// PKCE deployments adopt credentials through a separate, no-sync path. The
+// existing application authorization routes save credentials and start sync.
+for (const path of ["/trakt", "/callback", "/trakt/device", "/trakt/device/poll"]) {
+    authRoutes.use(path, async (c, next) => {
+        if (process.env.TRAKT_AUTH_MODE === "pkce") {
+            return apiError(c, 409, "In-app Trakt authorization is disabled in PKCE mode");
+        }
+        await next();
+    });
+}
 
 const SESSION_COOKIE_OPTIONS = {
     httpOnly: true,
@@ -33,6 +44,56 @@ function normalizeUsername(value: unknown): string | null {
     if (typeof value !== "string") return null;
     const username = value.trim().toLowerCase();
     return username.length >= 3 && username.length <= 64 && !/\s/.test(username) ? username : null;
+}
+
+type TraktDeviceAuthorization = {
+    device_code: string;
+    user_code: string;
+    verification_url: string;
+    expires_in: number;
+    interval: number;
+};
+
+const deviceAuthorizations = new Map<number, TraktDeviceAuthorization>();
+
+async function getSessionUserId(c: Context): Promise<number | null> {
+    const token = getCookie(c, "session") || c.req.header("Authorization")?.replace("Bearer ", "");
+    return token ? verifyToken(token) : null;
+}
+
+async function saveTraktTokens(
+    userId: number,
+    tokens: { access_token: string; refresh_token: string; expires_in: number },
+    username: string | null,
+) {
+    const db = getDb();
+    const secret = resolveApiSecret();
+    await db
+        .update(users)
+        .set({
+            traktAccessToken: encryptToken(tokens.access_token, secret),
+            traktRefreshToken: encryptToken(tokens.refresh_token, secret),
+            tokenExpiresAt: new Date(Date.now() + tokens.expires_in * 1000),
+            traktUsername: username,
+            updatedAt: new Date(),
+        })
+        .where(eq(users.id, userId));
+    await db.insert(syncState).values({ userId }).onConflictDoNothing();
+    await registerUserSyncJob(userId);
+    await registerUserJellyfinCollectionJob(userId);
+    triggerFullSync(userId).catch(console.error);
+}
+
+async function getTraktUsername(accessToken: string, clientId: string): Promise<string | null> {
+    const profileRes = await fetch("https://api.trakt.tv/users/me", {
+        headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "trakt-api-version": "2",
+            "trakt-api-key": clientId,
+        },
+    });
+    if (!profileRes.ok) return null;
+    return ((await profileRes.json()) as { username: string }).username;
 }
 
 async function readCredentials(c: Context) {
@@ -78,6 +139,7 @@ authRoutes.post("/local/register", async (c) => {
         await db.insert(syncState).values({ userId }).onConflictDoNothing();
     }
 
+    await registerUserJellyfinCollectionJob(userId);
     const token = await signToken(userId);
     setSessionCookie(c, token);
     return c.json({ ok: true, userId, localUsername: credentials.username });
@@ -116,6 +178,71 @@ authRoutes.post("/local/login", async (c) => {
             traktUsername: user.traktUsername,
         },
     });
+});
+
+// POST /auth/trakt/device — start a Device Code authorization for the signed-in dashboard user.
+authRoutes.post("/trakt/device", async (c) => {
+    if (process.env.TRAKT_AUTH_MODE !== "device") {
+        return apiError(c, 409, "Trakt device authorization is not enabled");
+    }
+    const userId = await getSessionUserId(c);
+    if (!userId) return apiError(c, 401, "Unauthorized");
+
+    const clientId = process.env.TRAKT_CLIENT_ID!;
+    const response = await fetch("https://api.trakt.tv/oauth/device/code", {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            "trakt-api-version": "2",
+            "trakt-api-key": clientId,
+        },
+        body: JSON.stringify({ client_id: clientId }),
+    });
+    if (!response.ok) return apiError(c, 502, "Could not start Trakt device authorization");
+
+    const auth = (await response.json()) as TraktDeviceAuthorization;
+    deviceAuthorizations.set(userId, auth);
+    return c.json({
+        userCode: auth.user_code,
+        verificationUrl: auth.verification_url,
+        expiresIn: auth.expires_in,
+        interval: auth.interval,
+    });
+});
+
+// POST /auth/trakt/device/poll — finalize an approved Device Code authorization.
+authRoutes.post("/trakt/device/poll", async (c) => {
+    if (process.env.TRAKT_AUTH_MODE !== "device") {
+        return apiError(c, 409, "Trakt device authorization is not enabled");
+    }
+    const userId = await getSessionUserId(c);
+    if (!userId) return apiError(c, 401, "Unauthorized");
+    const auth = deviceAuthorizations.get(userId);
+    if (!auth) return apiError(c, 404, "Start device authorization first");
+
+    const response = await fetch("https://api.trakt.tv/oauth/device/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            code: auth.device_code,
+            client_id: process.env.TRAKT_CLIENT_ID,
+            client_secret: process.env.TRAKT_CLIENT_SECRET,
+        }),
+    });
+    if (response.status === 400 || response.status === 404) {
+        return c.json({ status: "pending" });
+    }
+    if (!response.ok) return apiError(c, 502, "Trakt device authorization failed");
+
+    const tokens = (await response.json()) as {
+        access_token: string;
+        refresh_token: string;
+        expires_in: number;
+    };
+    const username = await getTraktUsername(tokens.access_token, process.env.TRAKT_CLIENT_ID!);
+    await saveTraktTokens(userId, tokens, username);
+    deviceAuthorizations.delete(userId);
+    return c.json({ status: "authorized", traktUsername: username });
 });
 
 // GET /auth/trakt — start OAuth
@@ -206,8 +333,9 @@ authRoutes.get("/callback", async (c) => {
 
         // Ensure syncState exists for existing users (may be missing on first run)
         await db.insert(syncState).values({ userId }).onConflictDoNothing();
-        // Re-register repeat job in case it was lost after restart
+        // Re-register repeat jobs in case they were lost after restart
         await registerUserSyncJob(userId);
+        await registerUserJellyfinCollectionJob(userId);
     } else {
         const secret = resolveApiSecret();
         const [newUser] = await db
@@ -224,8 +352,9 @@ authRoutes.get("/callback", async (c) => {
         // Init sync state
         await db.insert(syncState).values({ userId }).onConflictDoNothing();
 
-        // Task 5.3: Register repeat sync job for new user
+        // Register independent scheduled jobs for the new user
         await registerUserSyncJob(userId);
+        await registerUserJellyfinCollectionJob(userId);
     }
 
     const session = await signToken(userId);

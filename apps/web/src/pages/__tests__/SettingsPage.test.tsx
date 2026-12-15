@@ -40,6 +40,28 @@ vi.mock("../../hooks", () => ({
     useRemoveJellyfinExclusion: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
+vi.mock("../../lib/api", () => ({
+    api: {
+        history: {
+            export: (mediaType: string, format: string) =>
+                `/api/history/export?mediaType=${mediaType}&format=${format}`,
+        },
+        backup: {
+            runs: vi.fn().mockResolvedValue({ data: [] }),
+            files: vi.fn().mockResolvedValue({ data: [] }),
+            gdriveStatus: vi.fn().mockResolvedValue({ connected: false, configured: false }),
+            onedriveStatus: vi.fn().mockResolvedValue({ connected: false, configured: false }),
+            webdavStatus: vi.fn().mockResolvedValue({ connected: false }),
+            s3Status: vi.fn().mockResolvedValue({ connected: false }),
+            getSettings: vi.fn().mockResolvedValue({ scheduleHours: 0 }),
+        },
+    },
+}));
+vi.mock("../../lib/push", () => ({
+    isPushSupported: () => false,
+    getExistingSubscription: vi.fn().mockResolvedValue(null),
+}));
+
 vi.mock("../../lib/toast", () => ({
     useToast: () => ({
         toast: toastMock,
@@ -81,6 +103,8 @@ describe("SettingsPage", () => {
                 jellyfinUrl: null,
                 jellyfinApiKey: null,
                 jellyfinAutoDeleteLibraryIds: [],
+                jellyfinAutoDeleteUserId: null,
+                jellyfinAutoDeleteBindingRevision: null,
                 jellyfinAutoDeleteEnabled: false,
                 notificationEventTypes: ["series_premiere", "season_premiere", "finale", "regular"],
             }),

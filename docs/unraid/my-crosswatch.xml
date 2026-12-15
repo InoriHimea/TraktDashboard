@@ -20,5 +20,8 @@
   <Config Name="Web UI Port" Target="8787" Default="8787" Mode="tcp" Description="CrossWatch web UI and API port" Type="Port" Display="always" Required="true" Mask="false">8787</Config>
   <Config Name="Config" Target="/config" Default="/mnt/user/appdata/crosswatch" Mode="rw" Description="Persistent CrossWatch configuration, local tracker database, provider state and snapshots" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/crosswatch</Config>
   <Config Name="Timezone" Target="TZ" Default="Asia/Shanghai" Mode="" Description="Container timezone" Type="Variable" Display="always" Required="true" Mask="false">Asia/Shanghai</Config>
+  <Config Name="HTTP_PROXY" Target="HTTP_PROXY" Default="http://PROXY_HOST:7890" Mode="" Description="HTTP proxy (mihomo on Unraid)" Type="Variable" Display="always" Required="true" Mask="false">http://PROXY_HOST:7890</Config>
+  <Config Name="HTTPS_PROXY" Target="HTTPS_PROXY" Default="http://PROXY_HOST:7890" Mode="" Description="HTTPS proxy (mihomo on Unraid)" Type="Variable" Display="always" Required="true" Mask="false">http://PROXY_HOST:7890</Config>
+  <Config Name="NO_PROXY" Target="NO_PROXY" Default="localhost,127.0.0.1,UNRAID_HOST_IP,PROXY_HOST_IP" Mode="" Description="Hosts to bypass proxy" Type="Variable" Display="always" Required="true" Mask="false">localhost,127.0.0.1,UNRAID_HOST_IP,PROXY_HOST_IP</Config>
   <TailscaleStateDir/>
 </Container>

@@ -312,6 +312,9 @@ describe("settings routes", () => {
                 jellyfinUrl: null,
                 jellyfinApiKey: null,
                 jellyfinAutoDeleteLibraryIds: null,
+                jellyfinAutoDeleteUserId: null,
+                jellyfinAutoDeleteBindingAvailable: true,
+                jellyfinAutoDeleteBindingRevision: null,
                 jellyfinAutoDeleteEnabled: false,
                 notificationEventTypes: ["series_premiere", "season_premiere", "finale", "regular"],
             },
@@ -325,7 +328,11 @@ describe("settings routes", () => {
             syncIntervalMinutes: 60,
             httpProxy: null,
         };
-        const db = createMockDb({ selectResults: [[existing]] });
+        // The save reports the row it wrote; no row means a concurrent change (409).
+        const db = createMockDb({
+            selectResults: [[existing]],
+            insertResults: [[{ userId: TEST_USER_ID }]],
+        });
         dbMockState.db = db;
         const app = testApp("/settings", settingsRoutes);
 
@@ -375,7 +382,10 @@ describe("settings routes", () => {
     });
 
     it("accepts an empty-string httpProxy as a clear (P2-T11)", async () => {
-        dbMockState.db = createMockDb({ selectResults: [[]] });
+        dbMockState.db = createMockDb({
+            selectResults: [[]],
+            insertResults: [[{ userId: TEST_USER_ID }]],
+        });
         const app = testApp("/settings", settingsRoutes);
 
         const res = await app.request("/settings", jsonRequest("PUT", { httpProxy: "" }));

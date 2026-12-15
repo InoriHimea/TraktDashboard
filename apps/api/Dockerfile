@@ -3,7 +3,10 @@
 # then run on Bun. All runtime dependencies (hono, postgres, ioredis, bullmq, drizzle,
 # jose, zod, p-limit) are pure-JS and Bun-compatible, so there is no native-addon ABI
 # mismatch between the install and run stages. Bun is used only as the TS-native runtime.
-FROM node:22-alpine AS deps
+# For isolated builds, pass digest-pinned equivalents of these two base images.
+ARG NODE_BASE_IMAGE=node:22-alpine
+ARG BUN_BASE_IMAGE=oven/bun:1.2-alpine
+FROM ${NODE_BASE_IMAGE} AS deps
 WORKDIR /app
 
 # Build args for registry configuration
@@ -14,8 +17,10 @@ ARG APK_MIRROR=https://dl-cdn.alpinelinux.org/alpine
 RUN npm install -g pnpm@10.19.0 --registry=${NPM_REGISTRY}
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml bunfig.toml ./
+COPY patches/ ./patches/
 COPY packages/types/package.json ./packages/types/
 COPY packages/db/package.json ./packages/db/
+COPY packages/i18n/package.json ./packages/i18n/
 COPY apps/api/package.json ./apps/api/
 
 RUN pnpm install --frozen-lockfile
@@ -23,17 +28,22 @@ RUN pnpm install --frozen-lockfile
 # ─── Production image ─────────────────────────────────────────────────────────
 # Bun runs TypeScript natively — no build step needed.
 # Pinned to the 1.2 minor (matches the bun-types the workspace targets).
-FROM oven/bun:1.2-alpine AS runner
+FROM ${BUN_BASE_IMAGE} AS runner
 WORKDIR /app
 
 # Build args for registry configuration
 ARG APK_MIRROR=https://dl-cdn.alpinelinux.org/alpine
+ARG APK_RUNTIME_BRANCH=
 
-# Switch apk mirror if specified
-RUN if [ "${APK_MIRROR}" != "https://dl-cdn.alpinelinux.org/alpine" ]; then \
+COPY apps/api/install-runtime-deps.sh /tmp/install-runtime-deps.sh
+# Keep the legacy path for existing builders; an explicit branch uses an isolated repository list.
+RUN APK_MIRROR="${APK_MIRROR%/}" \
+    && test -n "$APK_MIRROR" \
+    && if [ -z "$APK_RUNTIME_BRANCH" ] && [ "$APK_MIRROR" != "https://dl-cdn.alpinelinux.org/alpine" ]; then \
       sed -i "s|https://dl-cdn.alpinelinux.org/alpine|${APK_MIRROR}|g" /etc/apk/repositories; \
     fi \
-    && apk add --no-cache curl
+    && sh /tmp/install-runtime-deps.sh "$APK_MIRROR" "${APK_RUNTIME_BRANCH:-}" \
+    && rm /tmp/install-runtime-deps.sh
 
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=deps /app/apps/api/node_modules ./apps/api/node_modules

@@ -24,6 +24,7 @@ const DiscoverPage = React.lazy(() => import("./pages/DiscoverPage"));
 const ListsPage = React.lazy(() => import("./pages/ListsPage"));
 const CollectionPage = React.lazy(() => import("./pages/CollectionPage"));
 const JellyfinStatsPage = React.lazy(() => import("./pages/JellyfinStatsPage"));
+const RssPage = React.lazy(() => import("./pages/RssPage"));
 
 // Error Boundary component
 class ErrorBoundary extends React.Component<
@@ -181,6 +182,7 @@ export default function App() {
                                     />
                                     <Route path="/stats" element={<StatsPage />} />
                                     <Route path="/jellyfin" element={<JellyfinStatsPage />} />
+                                    <Route path="/rss" element={<RssPage />} />
                                     <Route
                                         path="/sync"
                                         element={<Navigate to="/settings" replace />}

@@ -117,8 +117,10 @@ describe("HistoryDuplicatesPage", () => {
             isError: false,
         } as never);
         renderPage();
-        expect(screen.getByText("未发现重复记录")).toBeInTheDocument();
-        expect(screen.getByText("当前时间窗口内没有找到重复的观看记录。")).toBeInTheDocument();
+        expect(screen.getByText("未发现待核候选")).toBeInTheDocument();
+        expect(
+            screen.getByText("当前时间窗内没有找到需要核对的观看记录候选。"),
+        ).toBeInTheDocument();
     });
 
     it("renders an episode group's label with season/episode and title", () => {
@@ -193,8 +195,9 @@ describe("HistoryDuplicatesPage", () => {
             isError: false,
         } as never);
         renderPage();
-        expect(screen.getByText("共 1 组重复记录")).toBeInTheDocument();
-        expect(screen.getByText("建议删除 1 条")).toBeInTheDocument();
+        expect(screen.getByText("共 1 组待核候选")).toBeInTheDocument();
+        expect(screen.getByText("待核候选 1 条")).toBeInTheDocument();
+        expect(screen.queryByText(/建议删除|确定重复/)).toBeNull();
         expect(screen.getByText("1 组间隔小于 6 小时")).toBeInTheDocument();
     });
 
@@ -247,22 +250,21 @@ describe("HistoryDuplicatesPage", () => {
         expect(screen.getByText("距上一条 3 天")).toBeInTheDocument();
     });
 
-    it("shows each entry's watch-interval end time computed from the group's runtime", () => {
+    it("shows only the watchedAt event timestamp, never a runtime-derived watch interval", () => {
+        const watchedAt = "2026-01-01T00:00:00.000Z";
         const group = makeEpisodeGroup({
             runtime: 24,
-            entries: [makeEntry({ id: 1, watchedAt: "2026-01-01T00:00:00.000Z" })],
+            entries: [makeEntry({ id: 1, watchedAt })],
         });
         mockUseHistoryDuplicates.mockReturnValue({
             data: { groups: [group], windowHours: 72 },
             isLoading: false,
             isError: false,
         } as never);
-        renderPage();
-        const expectedEnd = new Date("2026-01-01T00:24:00.000Z").toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-        });
-        expect(screen.getByText(`→ ${expectedEnd}`, { exact: false })).toBeInTheDocument();
+        const { container } = renderPage();
+        const eventTime = container.querySelector(".tabular-nums");
+        expect(eventTime?.textContent).toBe(new Date(watchedAt).toLocaleString());
+        expect(screen.queryByText("→", { exact: false })).toBeNull();
     });
 
     it("shows no end time when the group's runtime is unknown", () => {
@@ -276,7 +278,7 @@ describe("HistoryDuplicatesPage", () => {
         expect(screen.queryByText("→", { exact: false })).toBeNull();
     });
 
-    it("flags an entry whose gap is within the previous watch's runtime as overlapping", () => {
+    it("labels a gap shorter than nominal runtime only as an estimate requiring review", () => {
         const group = makeEpisodeGroup({
             runtime: 24,
             entries: [
@@ -295,32 +297,150 @@ describe("HistoryDuplicatesPage", () => {
             isError: false,
         } as never);
         renderPage();
-        expect(screen.getByText("与前一次观看重叠")).toBeInTheDocument();
+        expect(screen.getByText("间隔短于名义时长（估算，需核对）")).toBeInTheDocument();
+        expect(screen.queryByText("与前一次观看重叠")).toBeNull();
     });
 
-    it("does not flag an entry whose gap exceeds the previous watch's runtime", () => {
-        const group = makeEpisodeGroup({
-            runtime: 24,
-            entries: [
-                makeEntry({ id: 1, watchedAt: "2026-01-01T00:00:00.000Z" }),
-                makeEntry({
-                    id: 2,
-                    watchedAt: "2026-01-01T00:30:00.000Z",
-                    gapFromPreviousHours: 30 / 60,
-                    suggested: true,
-                }),
-            ],
-        });
+    it.each([24, 30])(
+        "does not show a shorter-than-runtime estimate for a %i-minute gap with a 24-minute runtime",
+        (gapMinutes) => {
+            const group = makeEpisodeGroup({
+                runtime: 24,
+                entries: [
+                    makeEntry({ id: 1, watchedAt: "2026-01-01T00:00:00.000Z" }),
+                    makeEntry({
+                        id: 2,
+                        watchedAt: new Date(
+                            Date.parse("2026-01-01T00:00:00.000Z") + gapMinutes * 60000,
+                        ).toISOString(),
+                        gapFromPreviousHours: gapMinutes / 60,
+                        suggested: true,
+                    }),
+                ],
+            });
+            mockUseHistoryDuplicates.mockReturnValue({
+                data: { groups: [group], windowHours: 72 },
+                isLoading: false,
+                isError: false,
+            } as never);
+            renderPage();
+            expect(screen.queryByText("间隔短于名义时长（估算，需核对）")).toBeNull();
+            expect(screen.queryByText("与前一次观看重叠")).toBeNull();
+        },
+    );
+
+    it.each([null, 0, -24, NaN, Infinity])(
+        "does not estimate from an unknown or invalid runtime (%s)",
+        (runtime) => {
+            mockUseHistoryDuplicates.mockReturnValue({
+                data: {
+                    groups: [
+                        makeEpisodeGroup({
+                            runtime,
+                            entries: [
+                                makeEntry({ id: 1 }),
+                                makeEntry({
+                                    id: 2,
+                                    watchedAt: "2026-01-01T00:20:00.000Z",
+                                    gapFromPreviousHours: 20 / 60,
+                                }),
+                            ],
+                        }),
+                    ],
+                    windowHours: 72,
+                },
+                isLoading: false,
+                isError: false,
+            } as never);
+            renderPage();
+            expect(screen.queryByText("间隔短于名义时长（估算，需核对）")).toBeNull();
+            expect(screen.queryByText("与前一次观看重叠")).toBeNull();
+            expect(screen.queryByText("→", { exact: false })).toBeNull();
+            expect(screen.queryByText(/Invalid Date/)).toBeNull();
+        },
+    );
+
+    it.each([-1 / 60, NaN, Infinity])(
+        "does not display an estimate, gap, or short-burst count for an invalid gap (%s)",
+        (gapFromPreviousHours) => {
+            mockUseHistoryDuplicates.mockReturnValue({
+                data: {
+                    groups: [
+                        makeEpisodeGroup({
+                            runtime: 24,
+                            entries: [
+                                makeEntry({ id: 1 }),
+                                makeEntry({
+                                    id: 2,
+                                    watchedAt: "2026-01-01T00:20:00.000Z",
+                                    gapFromPreviousHours,
+                                }),
+                            ],
+                        }),
+                    ],
+                    windowHours: 72,
+                },
+                isLoading: false,
+                isError: false,
+            } as never);
+            renderPage();
+            expect(screen.queryByText("间隔短于名义时长（估算，需核对）")).toBeNull();
+            expect(screen.queryByText("与前一次观看重叠")).toBeNull();
+            expect(screen.queryByText(/^距上一条/)).toBeNull();
+            expect(screen.queryByText(/组间隔小于/)).toBeNull();
+        },
+    );
+
+    it.each([
+        ["2026-01-01T00:00:00.000Z", "invalid"],
+        ["invalid", "2026-01-01T00:20:00.000Z"],
+        ["2026-01-01T00:00:00.000Z", ""],
+        ["2026-01-01T00:20:00.000Z", "2026-01-01T00:00:00.000Z"],
+    ])(
+        "does not estimate from invalid or reversed event timestamps (%s, %s)",
+        (previousTime, currentTime) => {
+            mockUseHistoryDuplicates.mockReturnValue({
+                data: {
+                    groups: [
+                        makeEpisodeGroup({
+                            runtime: 24,
+                            entries: [
+                                makeEntry({ id: 1, watchedAt: previousTime }),
+                                makeEntry({
+                                    id: 2,
+                                    watchedAt: currentTime,
+                                    gapFromPreviousHours: 20 / 60,
+                                }),
+                            ],
+                        }),
+                    ],
+                    windowHours: 72,
+                },
+                isLoading: false,
+                isError: false,
+            } as never);
+            renderPage();
+            expect(screen.queryByText("间隔短于名义时长（估算，需核对）")).toBeNull();
+            expect(screen.queryByText("与前一次观看重叠")).toBeNull();
+            expect(screen.queryByText(/Invalid Date/)).toBeNull();
+        },
+    );
+
+    it("explains that clustering and nominal runtime cannot establish duplicates or merge different playIds", () => {
         mockUseHistoryDuplicates.mockReturnValue({
-            data: { groups: [group], windowHours: 72 },
+            data: { groups: [makeEpisodeGroup()], windowHours: 72 },
             isLoading: false,
             isError: false,
         } as never);
         renderPage();
-        expect(screen.queryByText("与前一次观看重叠")).toBeNull();
+        expect(screen.getByRole("heading", { name: "观看记录待核候选" })).toBeInTheDocument();
+        expect(screen.getByText(/时间窗只用于聚类，不是删除依据/)).toBeInTheDocument();
+        expect(screen.getByText(/名义时长估算不能证明记录重复/)).toBeInTheDocument();
+        expect(screen.getByText(/合法重看、多端播放、暂停或拖动/)).toBeInTheDocument();
+        expect(screen.getByText(/不同 playId 不能自动合并/)).toBeInTheDocument();
     });
 
-    it("pre-checks suggested entries and leaves non-suggested ones unchecked", () => {
+    it("starts with zero selection even when entries are suggested by the audit", () => {
         const group = makeEpisodeGroup({
             entries: [
                 makeEntry({ id: 1, suggested: false }),
@@ -335,10 +455,17 @@ describe("HistoryDuplicatesPage", () => {
         } as never);
         const { container } = renderPage();
         const boxes = checkboxes(container);
-        expect(boxes.map((b) => b.checked)).toEqual([false, true, true]);
+        expect(boxes.map((b) => b.checked)).toEqual([false, false, false]);
+        expect(screen.queryByRole("button", { name: /删除已选中的/ })).toBeNull();
     });
 
-    it("re-seeds the default selection when a fresh dataset lands, discarding manual toggles from the old one", () => {
+    it("keeps all entries unchecked when the initial asynchronous data arrives", () => {
+        mockUseHistoryDuplicates.mockReturnValue({
+            data: undefined,
+            isLoading: true,
+            isError: false,
+        } as never);
+        const { container, rerender } = renderPage();
         mockUseHistoryDuplicates.mockReturnValue({
             data: {
                 groups: [makeEpisodeGroup({ entries: [makeEntry({ id: 1, suggested: true })] })],
@@ -347,22 +474,41 @@ describe("HistoryDuplicatesPage", () => {
             isLoading: false,
             isError: false,
         } as never);
-        const { container, rerender } = render(
+        rerender(
             <MemoryRouter>
                 <HistoryDuplicatesPage />
             </MemoryRouter>,
         );
-        expect(checkboxes(container).map((b) => b.checked)).toEqual([true]);
+        expect(checkboxes(container).map((box) => box.checked)).toEqual([false]);
+        expect(screen.queryByRole("button", { name: /删除已选中的/ })).toBeNull();
+    });
 
-        // User manually unchecks the pre-suggested entry.
-        fireEvent.click(checkboxes(container)[0]);
-        expect(checkboxes(container)[0].checked).toBe(false);
-
-        // A fresh dataset lands (e.g. the window changed) with a different group.
+    it("clears explicit selection and closes confirmation when fresh same-window data arrives", async () => {
         mockUseHistoryDuplicates.mockReturnValue({
             data: {
-                groups: [makeEpisodeGroup({ entries: [makeEntry({ id: 2, suggested: true })] })],
-                windowHours: 24,
+                groups: [makeEpisodeGroup({ entries: [makeEntry({ id: 1 })] })],
+                windowHours: 72,
+            },
+            isLoading: false,
+            isError: false,
+        } as never);
+        const { container, rerender } = renderPage();
+        fireEvent.click(checkboxes(container)[0]);
+        fireEvent.click(screen.getByRole("button", { name: "删除已选中的 1 条" }));
+        expect(screen.getByText("从 Trakt.tv 永久删除这些记录？")).toBeInTheDocument();
+
+        // 返回新对象，即使保留同一 ID，也必须重新由用户核对并勾选。
+        mockUseHistoryDuplicates.mockReturnValue({
+            data: {
+                groups: [
+                    makeEpisodeGroup({
+                        entries: [
+                            makeEntry({ id: 1, suggested: true }),
+                            makeEntry({ id: 2, suggested: true }),
+                        ],
+                    }),
+                ],
+                windowHours: 72,
             },
             isLoading: false,
             isError: false,
@@ -373,7 +519,97 @@ describe("HistoryDuplicatesPage", () => {
             </MemoryRouter>,
         );
 
-        expect(checkboxes(container).map((b) => b.checked)).toEqual([true]);
+        expect(checkboxes(container).map((box) => box.checked)).toEqual([false, false]);
+        expect(screen.queryByRole("button", { name: /删除已选中的/ })).toBeNull();
+        expect(mutateAsync).not.toHaveBeenCalled();
+        // 退场动画可短暂保留旧按钮，但旧确认回调必须已失效。
+        const exitingDialog = screen
+            .queryByText("从 Trakt.tv 永久删除这些记录？")
+            ?.closest(".hud-panel-strong") as HTMLElement | null;
+        if (exitingDialog) {
+            fireEvent.click(within(exitingDialog).getByRole("button", { name: "确认" }));
+        }
+        expect(mutateAsync).not.toHaveBeenCalled();
+        await vi.waitFor(() =>
+            expect(screen.queryByText("从 Trakt.tv 永久删除这些记录？")).toBeNull(),
+        );
+        expect(mutateAsync).not.toHaveBeenCalled();
+    });
+
+    it("immediately clears selection and confirmation on a window change even while data stays identical", async () => {
+        const data = {
+            groups: [makeEpisodeGroup({ entries: [makeEntry({ id: 1 })] })],
+            windowHours: 72,
+        };
+        mockUseHistoryDuplicates.mockReturnValue({
+            data,
+            isLoading: false,
+            isError: false,
+        } as never);
+        const { container } = renderPage();
+        fireEvent.click(checkboxes(container)[0]);
+        fireEvent.click(screen.getByRole("button", { name: "删除已选中的 1 条" }));
+        expect(screen.getByText("从 Trakt.tv 永久删除这些记录？")).toBeInTheDocument();
+
+        // 保留旧响应，模拟新窗口请求尚未返回；不能继续提交旧选择。
+        fireEvent.change(screen.getByDisplayValue("72"), { target: { value: "24" } });
+        expect(mockUseHistoryDuplicates).toHaveBeenLastCalledWith(24);
+        expect(checkboxes(container).map((box) => box.checked)).toEqual([false]);
+        expect(screen.queryByRole("button", { name: /删除已选中的/ })).toBeNull();
+        expect(mutateAsync).not.toHaveBeenCalled();
+        const exitingDialog = screen
+            .queryByText("从 Trakt.tv 永久删除这些记录？")
+            ?.closest(".hud-panel-strong") as HTMLElement | null;
+        if (exitingDialog) {
+            fireEvent.click(within(exitingDialog).getByRole("button", { name: "确认" }));
+        }
+        expect(mutateAsync).not.toHaveBeenCalled();
+        await vi.waitFor(() =>
+            expect(screen.queryByText("从 Trakt.tv 永久删除这些记录？")).toBeNull(),
+        );
+        expect(mutateAsync).not.toHaveBeenCalled();
+
+        fireEvent.change(screen.getByDisplayValue("24"), { target: { value: "72" } });
+        expect(checkboxes(container).map((box) => box.checked)).toEqual([false]);
+    });
+
+    it("submits only newly selected current IDs after an audit refetch removes the previous IDs", async () => {
+        mutateAsync.mockResolvedValue({ ok: true, deleted: 1, notFound: 0 });
+        mockUseHistoryDuplicates.mockReturnValue({
+            data: {
+                groups: [makeEpisodeGroup({ entries: [makeEntry({ id: 1 })] })],
+                windowHours: 72,
+            },
+            isLoading: false,
+            isError: false,
+        } as never);
+        const { container, rerender } = renderPage();
+        fireEvent.click(checkboxes(container)[0]);
+        expect(checkboxes(container)[0].checked).toBe(true);
+
+        mockUseHistoryDuplicates.mockReturnValue({
+            data: {
+                groups: [makeEpisodeGroup({ entries: [makeEntry({ id: 200, suggested: true })] })],
+                windowHours: 72,
+            },
+            isLoading: false,
+            isError: false,
+        } as never);
+        rerender(
+            <MemoryRouter>
+                <HistoryDuplicatesPage />
+            </MemoryRouter>,
+        );
+        expect(checkboxes(container)[0].checked).toBe(false);
+        expect(mutateAsync).not.toHaveBeenCalled();
+        fireEvent.click(checkboxes(container)[0]);
+        fireEvent.click(screen.getByRole("button", { name: "删除已选中的 1 条" }));
+        const dialog = screen
+            .getByText("从 Trakt.tv 永久删除这些记录？")
+            .closest(".hud-panel-strong") as HTMLElement;
+        fireEvent.click(within(dialog).getByRole("button", { name: "确认" }));
+        expect(mutateAsync).toHaveBeenCalledWith([200]);
+        await vi.waitFor(() => expect(toast).toHaveBeenCalledWith("已删除 1 条记录", "success"));
     });
 
     it("toggles an individual checkbox on click", () => {
@@ -392,6 +628,26 @@ describe("HistoryDuplicatesPage", () => {
         expect(box.checked).toBe(true);
         fireEvent.click(box);
         expect(box.checked).toBe(false);
+    });
+
+    it("keeps an explicit selection on a normal rerender with the same window and data", () => {
+        const data = {
+            groups: [makeEpisodeGroup({ entries: [makeEntry({ id: 1 })] })],
+            windowHours: 72,
+        };
+        mockUseHistoryDuplicates.mockReturnValue({
+            data,
+            isLoading: false,
+            isError: false,
+        } as never);
+        const { container, rerender } = renderPage();
+        fireEvent.click(checkboxes(container)[0]);
+        rerender(
+            <MemoryRouter>
+                <HistoryDuplicatesPage />
+            </MemoryRouter>,
+        );
+        expect(checkboxes(container)[0].checked).toBe(true);
     });
 
     it("select-all and deselect-all toggle every checkbox", () => {
@@ -454,7 +710,7 @@ describe("HistoryDuplicatesPage", () => {
     });
 
     describe("delete flow", () => {
-        function renderWithOneSuggested() {
+        function renderWithOneSelected() {
             mockUseHistoryDuplicates.mockReturnValue({
                 data: {
                     groups: [
@@ -465,12 +721,17 @@ describe("HistoryDuplicatesPage", () => {
                 isLoading: false,
                 isError: false,
             } as never);
-            return renderPage();
+            const result = renderPage();
+            const [box] = checkboxes(result.container);
+            expect(box.checked).toBe(false);
+            fireEvent.click(box);
+            expect(mutateAsync).not.toHaveBeenCalled();
+            return result;
         }
 
         it("opens a confirm dialog naming the selected count and deletes on confirm", async () => {
             mutateAsync.mockResolvedValue({ ok: true, deleted: 1, notFound: 0 });
-            renderWithOneSuggested();
+            renderWithOneSelected();
 
             fireEvent.click(screen.getByText("删除已选中的 1 条"));
             expect(screen.getByText("从 Trakt.tv 永久删除这些记录？")).toBeInTheDocument();
@@ -488,7 +749,7 @@ describe("HistoryDuplicatesPage", () => {
         });
 
         it("cancels without deleting", () => {
-            renderWithOneSuggested();
+            renderWithOneSelected();
             fireEvent.click(screen.getByText("删除已选中的 1 条"));
             const dialog = screen
                 .getByText("从 Trakt.tv 永久删除这些记录？")
@@ -499,7 +760,7 @@ describe("HistoryDuplicatesPage", () => {
 
         it("shows the thrown error message when the removal fails", async () => {
             mutateAsync.mockRejectedValue(new Error("network down"));
-            renderWithOneSuggested();
+            renderWithOneSelected();
             fireEvent.click(screen.getByText("删除已选中的 1 条"));
             const dialog = screen
                 .getByText("从 Trakt.tv 永久删除这些记录？")
@@ -511,7 +772,7 @@ describe("HistoryDuplicatesPage", () => {
 
         it("falls back to the generic failure message when the rejection has no message", async () => {
             mutateAsync.mockRejectedValue({});
-            renderWithOneSuggested();
+            renderWithOneSelected();
             fireEvent.click(screen.getByText("删除已选中的 1 条"));
             const dialog = screen
                 .getByText("从 Trakt.tv 永久删除这些记录？")

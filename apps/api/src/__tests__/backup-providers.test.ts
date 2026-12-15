@@ -611,12 +611,35 @@ describe("pollOneDriveToken", () => {
 });
 
 describe("uploadToOneDrive", () => {
+    it("creates the backup folder before the first upload", async () => {
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValueOnce(jsonRes(404, {}))
+            .mockResolvedValueOnce(jsonRes(201, { id: "folder1" }))
+            .mockResolvedValueOnce(jsonRes(200, { id: "item1" }));
+        vi.stubGlobal("fetch", fetchMock);
+        const result = await uploadToOneDrive(oneDriveToken, Buffer.from("small"), "b.gz");
+        expect(result.itemId).toBe("item1");
+        expect(fetchMock).toHaveBeenNthCalledWith(
+            2,
+            expect.stringContaining("/me/drive/root/children"),
+            expect.objectContaining({ method: "POST" }),
+        );
+    });
+
+    it("reports a folder lookup error before uploading", async () => {
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonRes(403, {})));
+        await expect(uploadToOneDrive(oneDriveToken, Buffer.from("small"), "b.gz")).rejects.toThrow(
+            "OneDrive folder lookup failed (403)",
+        );
+    });
+
     it("PUTs small files (<=4MB) directly", async () => {
         const fetchMock = vi.fn().mockResolvedValue(jsonRes(200, { id: "item1" }));
         vi.stubGlobal("fetch", fetchMock);
         const result = await uploadToOneDrive(oneDriveToken, Buffer.from("small"), "b.gz");
         expect(result.itemId).toBe("item1");
-        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
         expect(fetchMock).toHaveBeenCalledWith(
             expect.stringContaining(":/content"),
             expect.objectContaining({ method: "PUT" }),
@@ -624,7 +647,13 @@ describe("uploadToOneDrive", () => {
     });
 
     it("throws with the upstream body when the small-file PUT fails", async () => {
-        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(textRes(413, "too large")));
+        vi.stubGlobal(
+            "fetch",
+            vi
+                .fn()
+                .mockResolvedValueOnce(jsonRes(200, { id: "folder1" }))
+                .mockResolvedValueOnce(textRes(413, "too large")),
+        );
         await expect(uploadToOneDrive(oneDriveToken, Buffer.from("small"), "b.gz")).rejects.toThrow(
             "too large",
         );
@@ -657,7 +686,13 @@ describe("uploadToOneDrive", () => {
 
     it("throws when creating the upload session fails", async () => {
         const big = Buffer.alloc(5 * 1024 * 1024, 1);
-        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonRes(500, {})));
+        vi.stubGlobal(
+            "fetch",
+            vi
+                .fn()
+                .mockResolvedValueOnce(jsonRes(200, { id: "folder1" }))
+                .mockResolvedValueOnce(jsonRes(500, {})),
+        );
         await expect(uploadToOneDrive(oneDriveToken, big, "big.gz")).rejects.toThrow(
             "createUploadSession failed",
         );

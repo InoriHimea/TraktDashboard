@@ -1,5 +1,11 @@
-import { randomUUID } from "node:crypto";
-import { getDb, users, metadataCache, userSettings } from "@trakt-dashboard/db";
+import { createHash, randomUUID } from "node:crypto";
+import {
+    getDb,
+    users,
+    metadataCache,
+    userSettings,
+    traktRefreshAttempts,
+} from "@trakt-dashboard/db";
 import { eq, and } from "drizzle-orm";
 import { getRedis } from "../jobs/scheduler.js";
 import { providerFetch, sleep } from "../lib/http.js";
@@ -389,51 +395,123 @@ async function refreshToken(userId: number): Promise<string> {
             if (!tokenExpiresSoon(user.tokenExpiresAt))
                 return decryptToken(user.traktAccessToken, resolveApiSecret());
 
-            const tokenUrl = "https://api.trakt.tv/oauth/token";
+            const apiSecret = resolveApiSecret();
+            const refreshToken = decryptToken(user.traktRefreshToken, apiSecret);
+            const clientId = process.env.TRAKT_CLIENT_ID;
+            const redirectUri = process.env.TRAKT_REDIRECT_URI;
+            const mode = process.env.TRAKT_AUTH_MODE;
+            if (!clientId || (mode === "pkce" && !redirectUri)) {
+                throw new Error("Trakt refresh configuration is incomplete");
+            }
             const proxyUrl = await getProxyUrl();
-            const tokenRes = await providerFetch({
-                url: tokenUrl,
-                init: {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        refresh_token: decryptToken(user.traktRefreshToken, resolveApiSecret()),
-                        client_id: process.env.TRAKT_CLIENT_ID,
-                        client_secret: process.env.TRAKT_CLIENT_SECRET,
-                        redirect_uri: process.env.TRAKT_REDIRECT_URI,
-                        grant_type: "refresh_token",
-                    }),
-                },
-                proxyUrl,
-                timeoutMs: FETCH_TIMEOUT_MS,
-                maxRetries: 0,
-                prefix: "trakt:refresh",
-                rateLimiter: getProviderRateLimiter("trakt"),
-            });
+            const db = getDb();
+            // This independent commit precedes dispatch. Never clear it on failure: the
+            // provider may have consumed the token even if no usable response arrived.
+            let claimed: unknown[];
+            try {
+                claimed = await db
+                    .insert(traktRefreshAttempts)
+                    .values({
+                        tokenFingerprint: createHash("sha256").update(refreshToken).digest("hex"),
+                    })
+                    .onConflictDoNothing({ target: traktRefreshAttempts.tokenFingerprint })
+                    .returning({ attemptedAt: traktRefreshAttempts.attemptedAt });
+            } catch {
+                throw new Error("Trakt refresh dispatch record unconfirmed");
+            }
+            if (claimed.length !== 1) throw new Error("Trakt refresh requires reconciliation");
 
-            if (!tokenRes.ok) {
-                throw new TraktApiError(tokenRes.status, await tokenRes.text());
+            let tokenRes: Response;
+            let data: { access_token: string; refresh_token: string; expiresAt: number };
+            try {
+                tokenRes = await providerFetch({
+                    url: "https://auth.trakt.tv/oauth/token",
+                    init: {
+                        method: "POST",
+                        redirect: "error",
+                        headers: {
+                            Accept: "application/json",
+                            "Content-Type": "application/json",
+                            "User-Agent": "TraktDashboard/1.0",
+                            "trakt-api-key": clientId,
+                            "trakt-api-version": "2",
+                        },
+                        body: JSON.stringify({
+                            refresh_token: refreshToken,
+                            client_id: clientId,
+                            ...(mode === "pkce"
+                                ? {}
+                                : { client_secret: process.env.TRAKT_CLIENT_SECRET }),
+                            ...(mode === "device" ? {} : { redirect_uri: redirectUri }),
+                            grant_type: "refresh_token",
+                        }),
+                    },
+                    proxyUrl,
+                    timeoutMs: FETCH_TIMEOUT_MS,
+                    maxRetries: 0,
+                    prefix: "trakt:refresh",
+                    rateLimiter: getProviderRateLimiter("trakt"),
+                });
+                if (tokenRes.status === 200) {
+                    const payload: unknown = await tokenRes.json();
+                    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+                        throw new Error("Invalid refresh response");
+                    }
+                    const { access_token, refresh_token, token_type, created_at, expires_in } =
+                        payload as Record<string, unknown>;
+                    const validToken = (value: unknown): value is string =>
+                        typeof value === "string" &&
+                        value.length > 0 &&
+                        value.length <= 8192 &&
+                        !/[\s\p{Cc}]/u.test(value);
+                    if (
+                        !validToken(access_token) ||
+                        !validToken(refresh_token) ||
+                        refresh_token === refreshToken ||
+                        typeof token_type !== "string" ||
+                        token_type.toLowerCase() !== "bearer" ||
+                        typeof created_at !== "number" ||
+                        !Number.isSafeInteger(created_at) ||
+                        created_at <= 0 ||
+                        typeof expires_in !== "number" ||
+                        !Number.isSafeInteger(expires_in) ||
+                        expires_in <= 0
+                    ) {
+                        throw new Error("Invalid refresh response");
+                    }
+                    const expiresAt = (created_at + expires_in) * 1000;
+                    if (
+                        !Number.isSafeInteger(expiresAt) ||
+                        expiresAt <= Date.now() ||
+                        expiresAt > 8640000000000000
+                    ) {
+                        throw new Error("Invalid refresh response");
+                    }
+                    data = { access_token, refresh_token, expiresAt };
+                } else {
+                    void tokenRes.body?.cancel().catch(() => {});
+                    throw new TraktApiError(tokenRes.status, "Trakt refresh rejected");
+                }
+            } catch (error) {
+                if (error instanceof TraktApiError) throw error;
+                throw new Error("Trakt refresh result unconfirmed");
             }
 
-            const data = (await tokenRes.json()) as {
-                access_token: string;
-                refresh_token: string;
-                expires_in: number;
-            };
-
-            const apiSecret = resolveApiSecret();
-            const updated = await getDb()
+            const updated = await db
                 .update(users)
                 .set({
                     traktAccessToken: encryptToken(data.access_token, apiSecret),
                     traktRefreshToken: encryptToken(data.refresh_token, apiSecret),
-                    tokenExpiresAt: new Date(Date.now() + data.expires_in * 1000),
+                    tokenExpiresAt: new Date(data.expiresAt),
                     updatedAt: new Date(),
                 })
                 .where(
                     and(eq(users.id, userId), eq(users.traktRefreshToken, user.traktRefreshToken)),
                 )
-                .returning({ traktAccessToken: users.traktAccessToken });
+                .returning({ id: users.id })
+                .catch(() => {
+                    throw new Error("Trakt refresh persistence unconfirmed");
+                });
 
             if (updated.length === 0) {
                 const latest = await readUserTokens(userId);

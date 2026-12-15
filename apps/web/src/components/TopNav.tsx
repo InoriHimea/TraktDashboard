@@ -15,6 +15,7 @@ import {
     ListOrdered,
     Archive,
     Server,
+    Rss,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNowPlaying, useJellyfinNowPlaying } from "../hooks/index";
@@ -38,6 +39,7 @@ const NAV = [
     { to: "/history", icon: Clock, labelKey: "nav.history" },
     { to: "/stats", icon: BarChart3, labelKey: "nav.statistics" },
     { to: "/jellyfin", icon: Server, labelKey: "nav.jellyfin" },
+    { to: "/rss", icon: Rss, labelKey: "rss.nav" },
     { to: "/settings", icon: Settings, labelKey: "nav.settings" },
 ];
 

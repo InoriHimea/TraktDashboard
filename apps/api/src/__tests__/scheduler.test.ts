@@ -41,6 +41,7 @@ const IORedisMock = vi.hoisted(() =>
 const syncMock = vi.hoisted(() => ({
     triggerIncrementalSync: vi.fn(),
     resetStaleRunningSyncs: vi.fn(),
+    syncCollectionFromJellyfin: vi.fn(),
 }));
 const backupMock = vi.hoisted(() => ({ runScheduledBackup: vi.fn() }));
 const airingRemindersMock = vi.hoisted(() => ({ runAiringReminders: vi.fn() }));
@@ -65,6 +66,7 @@ const {
     getSyncQueue,
     isQueueHealthy,
     registerUserBackupJob,
+    registerUserJellyfinCollectionJob,
     registerUserSyncJob,
     startScheduler,
     enqueueSyncNow,
@@ -113,12 +115,19 @@ const ORIGINAL_ENV = { ...process.env };
 beforeEach(() => {
     vi.clearAllMocks();
     delete process.env.SYNC_INTERVAL_MINUTES;
+    delete process.env.JELLYFIN_COLLECTION_SCHEDULER_ENABLED;
     queueInstance.upsertJobScheduler.mockResolvedValue(undefined);
     queueInstance.removeJobScheduler.mockResolvedValue(undefined);
     queueInstance.getRepeatableJobs.mockResolvedValue([]);
     queueInstance.removeRepeatableByKey.mockResolvedValue(undefined);
     syncMock.triggerIncrementalSync.mockResolvedValue(undefined);
     syncMock.resetStaleRunningSyncs.mockResolvedValue(undefined);
+    syncMock.syncCollectionFromJellyfin.mockResolvedValue({
+        added: 0,
+        updated: 0,
+        skipped: 0,
+        configured: true,
+    });
     backupMock.runScheduledBackup.mockResolvedValue(undefined);
     airingRemindersMock.runAiringReminders.mockResolvedValue({ sent: 0, pruned: 0 });
     jellyfinAutoDeleteMock.runJellyfinAutoDelete.mockResolvedValue({ deleted: 0, queued: 0 });
@@ -207,6 +216,31 @@ describe("registerUserBackupJob", () => {
     });
 });
 
+describe("registerUserJellyfinCollectionJob", () => {
+    it("removes only the Jellyfin Collection scheduler when its dedicated switch is disabled", async () => {
+        process.env.JELLYFIN_COLLECTION_SCHEDULER_ENABLED = "false";
+        process.env.SYNC_SCHEDULER_ENABLED = "false";
+        await registerUserJellyfinCollectionJob(1);
+        expect(queueInstance.removeJobScheduler).toHaveBeenCalledWith("jellyfin-collection-user-1");
+        expect(queueInstance.upsertJobScheduler).not.toHaveBeenCalled();
+    });
+
+    it("registers daily even when Trakt automatic sync is disabled", async () => {
+        process.env.SYNC_SCHEDULER_ENABLED = "false";
+        await registerUserJellyfinCollectionJob(1);
+        expect(queueInstance.upsertJobScheduler).toHaveBeenCalledWith(
+            "jellyfin-collection-user-1",
+            { pattern: "0 5 * * *" },
+            expect.objectContaining({ name: "jellyfin-collection-sync", data: { userId: 1 } }),
+        );
+    });
+
+    it("does not throw when registration fails", async () => {
+        queueInstance.upsertJobScheduler.mockRejectedValue(new Error("redis down"));
+        await expect(registerUserJellyfinCollectionJob(1)).resolves.toBeUndefined();
+    });
+});
+
 describe("registerUserSyncJob", () => {
     it("uses the user's configured syncIntervalMinutes", async () => {
         dbMockState.db = createMockDb([[{ syncIntervalMinutes: 30 }]]);
@@ -247,6 +281,21 @@ describe("registerUserSyncJob", () => {
         dbMockState.db = createMockDb([[{ syncIntervalMinutes: 30 }]]);
         queueInstance.upsertJobScheduler.mockRejectedValue(new Error("redis down"));
         await expect(registerUserSyncJob(1)).resolves.toBeUndefined();
+    });
+
+    it("removes the existing scheduler and registers nothing when SYNC_SCHEDULER_ENABLED=false", async () => {
+        process.env.SYNC_SCHEDULER_ENABLED = "false";
+        dbMockState.db = createMockDb([[{ syncIntervalMinutes: 30 }]]);
+        await registerUserSyncJob(1);
+        expect(queueInstance.removeJobScheduler).toHaveBeenCalledWith("sync-user-1");
+        expect(queueInstance.upsertJobScheduler).not.toHaveBeenCalled();
+    });
+
+    it("tolerates a failed scheduler removal while auto sync is disabled", async () => {
+        process.env.SYNC_SCHEDULER_ENABLED = "false";
+        queueInstance.removeJobScheduler.mockRejectedValue(new Error("redis down"));
+        await expect(registerUserSyncJob(1)).resolves.toBeUndefined();
+        expect(queueInstance.upsertJobScheduler).not.toHaveBeenCalled();
     });
 });
 
@@ -300,7 +349,7 @@ describe("startScheduler", () => {
         await expect(startScheduler()).resolves.toBeUndefined();
     });
 
-    it("registers sync + backup jobs for every existing user", async () => {
+    it("registers sync, backup, and Jellyfin Collection jobs for every existing user", async () => {
         dbMockState.db = createMockDb([
             [{ id: 1 }, { id: 2 }], // db.select({id}).from(users)
             [{ syncIntervalMinutes: 30 }], // user 1: getUserSyncInterval
@@ -324,6 +373,16 @@ describe("startScheduler", () => {
             "backup-user-1",
             { every: 6 * 60 * 60 * 1000 },
             expect.anything(),
+        );
+        expect(queueInstance.upsertJobScheduler).toHaveBeenCalledWith(
+            "jellyfin-collection-user-1",
+            { pattern: "0 5 * * *" },
+            expect.objectContaining({ name: "jellyfin-collection-sync", data: { userId: 1 } }),
+        );
+        expect(queueInstance.upsertJobScheduler).toHaveBeenCalledWith(
+            "jellyfin-collection-user-2",
+            { pattern: "0 5 * * *" },
+            expect.objectContaining({ name: "jellyfin-collection-sync", data: { userId: 2 } }),
         );
         expect(queueInstance.removeJobScheduler).toHaveBeenCalledWith("backup-user-2");
     });
@@ -352,6 +411,14 @@ describe("startScheduler", () => {
         it("incremental-sync: triggers a sync for the given user", async () => {
             await workerCapture.processor!({ name: "incremental-sync", data: { userId: 7 } });
             expect(syncMock.triggerIncrementalSync).toHaveBeenCalledWith(7);
+        });
+
+        it("jellyfin-collection-sync: syncs the user without depending on the Trakt scheduler", async () => {
+            await workerCapture.processor!({
+                name: "jellyfin-collection-sync",
+                data: { userId: 7 },
+            });
+            expect(syncMock.syncCollectionFromJellyfin).toHaveBeenCalledWith(7);
         });
 
         it("cleanup-cache: deletes metadata cache rows older than the max age (swallows its own errors)", async () => {

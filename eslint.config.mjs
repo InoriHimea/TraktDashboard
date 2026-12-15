@@ -103,6 +103,19 @@ export default tseslint.config(
         },
     },
     {
+        files: ["extensions/rss-push/{background,popup}.mjs"],
+        languageOptions: {
+            globals: { chrome: "readonly" },
+        },
+    },
+    {
+        // The popup and injected page collector use DOM APIs; the worker does not.
+        files: ["extensions/rss-push/popup.mjs", "extensions/rss-push/core/rss.mjs"],
+        languageOptions: {
+            globals: { ...globals.browser },
+        },
+    },
+    {
         // Test files use `any` for lightweight mocks — allowed (P1-T09).
         files: ["**/*.{test,spec}.{ts,tsx}", "**/__tests__/**"],
         rules: {

@@ -11,7 +11,7 @@ import {
     Database,
     Activity,
 } from "lucide-react";
-import type { JellyfinLibrary } from "@trakt-dashboard/types";
+import type { JellyfinLibrary, JellyfinDeleteUser, UserSettings } from "@trakt-dashboard/types";
 import {
     useSettings,
     useUpdateSettings,
@@ -45,7 +45,26 @@ import { JellyfinTab } from "./settings/JellyfinTab";
 import { BackupTab } from "./settings/BackupTab";
 import type { DeviceAuthState } from "./settings/shared";
 
+type TraktDeviceAuth = {
+    userCode: string;
+    verificationUrl: string;
+    expiresIn: number;
+    interval: number;
+} | null;
+
 type SettingsTabId = "general" | "jellyfin" | "notifications" | "backup";
+
+function deletionSettingsSnapshot(settings: UserSettings): string {
+    return JSON.stringify([
+        settings.jellyfinUrl,
+        settings.jellyfinApiKey,
+        settings.jellyfinAutoDeleteLibraryIds,
+        settings.jellyfinAutoDeleteUserId,
+        settings.jellyfinAutoDeleteEnabled,
+        settings.jellyfinAutoDeleteBindingAvailable,
+        settings.jellyfinAutoDeleteBindingRevision,
+    ]);
+}
 
 export default function SettingsPage() {
     const { data: settings, isLoading } = useSettings();
@@ -60,6 +79,49 @@ export default function SettingsPage() {
     const [jellyfinApiKey, setJellyfinApiKey] = useState("");
     const [jellyfinAutoDeleteIds, setJellyfinAutoDeleteIds] = useState<string[]>([]);
     const [jellyfinAutoDeleteEnabled, setJellyfinAutoDeleteEnabled] = useState(false);
+    const [jellyfinAutoDeleteUserId, setJellyfinAutoDeleteUserId] = useState("");
+    const [jellyfinBindingRevision, setJellyfinBindingRevision] = useState<string | null>(null);
+    const [jellyfinSettingsStale, setJellyfinSettingsStale] = useState(false);
+    const deletionSettingsSnapshotRef = useRef<string | null>(null);
+    const [deleteUsersRevision, setDeleteUsersRevision] = useState<string | null>(null);
+    const [jellyfinDeleteUsers, setJellyfinDeleteUsers] = useState<JellyfinDeleteUser[]>([]);
+    const [jellyfinDeleteUsersLoading, setJellyfinDeleteUsersLoading] = useState(false);
+    const [jellyfinDeleteUsersLoaded, setJellyfinDeleteUsersLoaded] = useState(false);
+    const [jellyfinDeleteUsersError, setJellyfinDeleteUsersError] = useState<string | null>(null);
+    const deleteUsersGeneration = useRef(0);
+    const deleteUsersController = useRef<AbortController | null>(null);
+    const invalidateDeleteUsers = useCallback(() => {
+        deleteUsersGeneration.current += 1;
+        deleteUsersController.current?.abort();
+        setJellyfinDeleteUsers([]);
+        setDeleteUsersRevision(null);
+        setJellyfinDeleteUsersLoaded(false);
+        setJellyfinDeleteUsersLoading(false);
+        setJellyfinDeleteUsersError(null);
+    }, []);
+    const deletionBindingAvailable = settings?.jellyfinAutoDeleteBindingAvailable === true;
+    const deletionConnectionDirty =
+        jellyfinUrl.trim() !== (settings?.jellyfinUrl ?? "") ||
+        jellyfinApiKey.trim() !== (settings?.jellyfinApiKey ?? "");
+    const selectedDeleteUser = jellyfinDeleteUsers.find(
+        (user) => user.id === jellyfinAutoDeleteUserId,
+    );
+    const canEnableDeletion =
+        deletionBindingAvailable &&
+        !jellyfinSettingsStale &&
+        !deletionConnectionDirty &&
+        !saving &&
+        !jellyfinDeleteUsersLoading &&
+        !jellyfinDeleteUsersError &&
+        Boolean(jellyfinBindingRevision) &&
+        jellyfinBindingRevision === settings?.jellyfinAutoDeleteBindingRevision &&
+        Boolean(jellyfinAutoDeleteUserId) &&
+        (selectedDeleteUser
+            ? !selectedDeleteUser.disabled
+            : !jellyfinDeleteUsersLoaded &&
+              jellyfinAutoDeleteUserId === settings?.jellyfinAutoDeleteUserId);
+    const deletionBindingReady =
+        canEnableDeletion && jellyfinAutoDeleteUserId === settings?.jellyfinAutoDeleteUserId;
     const [notifEventTypes, setNotifEventTypes] = useState<string[]>([
         "series_premiere",
         "season_premiere",
@@ -70,6 +132,8 @@ export default function SettingsPage() {
     const [jellyfinLibrariesLoading, setJellyfinLibrariesLoading] = useState(false);
     const { toast } = useToast();
     const [theme, setTheme] = useState<Theme>(loadTheme);
+    const [traktDeviceAuth, setTraktDeviceAuth] = useState<TraktDeviceAuth>(null);
+    const [traktAuthorizing, setTraktAuthorizing] = useState(false);
 
     // ── 备份状态 ──────────────────────────────────────────────────────────────
     // 云盘 OAuth 应用凭据（GDRIVE_CLIENT_ID/SECRET、ONEDRIVE_CLIENT_ID）需自备并配进
@@ -126,6 +190,7 @@ export default function SettingsPage() {
     // clobbering unsaved edits. Reset to false after a successful save so fresh
     // server values propagate.
     const hasSeededRef = useRef(false);
+    const saveInFlightRef = useRef(false);
 
     // Seed form from fetched settings on first load only.
     useEffect(() => {
@@ -137,6 +202,10 @@ export default function SettingsPage() {
         setJellyfinApiKey(settings.jellyfinApiKey ?? "");
         setJellyfinAutoDeleteIds(settings.jellyfinAutoDeleteLibraryIds ?? []);
         setJellyfinAutoDeleteEnabled(settings.jellyfinAutoDeleteEnabled ?? false);
+        setJellyfinAutoDeleteUserId(settings.jellyfinAutoDeleteUserId ?? "");
+        setJellyfinBindingRevision(settings.jellyfinAutoDeleteBindingRevision ?? null);
+        deletionSettingsSnapshotRef.current = deletionSettingsSnapshot(settings);
+        setJellyfinSettingsStale(false);
         setNotifEventTypes(
             settings.notificationEventTypes.length > 0
                 ? settings.notificationEventTypes
@@ -144,6 +213,30 @@ export default function SettingsPage() {
         );
         hasSeededRef.current = true;
     }, [settings]);
+
+    useEffect(() => {
+        if (!settings) return;
+        const snapshot = deletionSettingsSnapshot(settings);
+        if (deletionSettingsSnapshotRef.current === snapshot) return;
+        deletionSettingsSnapshotRef.current = snapshot;
+        // A refetch must not renew an old deletion intent. Keep unrelated form edits.
+        invalidateDeleteUsers();
+        setJellyfinUrl(settings.jellyfinUrl ?? "");
+        setJellyfinApiKey(settings.jellyfinApiKey ?? "");
+        setJellyfinAutoDeleteIds(settings.jellyfinAutoDeleteLibraryIds ?? []);
+        setJellyfinAutoDeleteUserId("");
+        setJellyfinBindingRevision(null);
+        setJellyfinAutoDeleteEnabled(false);
+        setJellyfinSettingsStale(true);
+        setDeleteNowTarget(null);
+    }, [settings, invalidateDeleteUsers]);
+    useEffect(
+        () => () => {
+            deleteUsersGeneration.current += 1;
+            deleteUsersController.current?.abort();
+        },
+        [],
+    );
 
     useEffect(() => {
         gdrivePollTimerRef.current = gdrivePollTimer;
@@ -275,6 +368,100 @@ export default function SettingsPage() {
         }
     }
 
+    function changeJellyfinUrl(value: string) {
+        if (value.trim() !== jellyfinUrl.trim()) {
+            setJellyfinAutoDeleteUserId("");
+            setJellyfinAutoDeleteEnabled(false);
+            setJellyfinBindingRevision(null);
+            setJellyfinSettingsStale(false);
+            setDeleteNowTarget(null);
+            invalidateDeleteUsers();
+        }
+        setJellyfinUrl(value);
+    }
+
+    function changeJellyfinApiKey(value: string) {
+        if (value.trim() !== jellyfinApiKey.trim()) {
+            setJellyfinAutoDeleteUserId("");
+            setJellyfinAutoDeleteEnabled(false);
+            setJellyfinBindingRevision(null);
+            setJellyfinSettingsStale(false);
+            setDeleteNowTarget(null);
+            invalidateDeleteUsers();
+        }
+        setJellyfinApiKey(value);
+    }
+
+    function changeJellyfinDeleteUser(value: string) {
+        if (saveInFlightRef.current || saving || jellyfinDeleteUsersLoading) return;
+        if (
+            value &&
+            (!jellyfinDeleteUsersLoaded ||
+                !deleteUsersRevision ||
+                deleteUsersRevision !== settings?.jellyfinAutoDeleteBindingRevision ||
+                !jellyfinDeleteUsers.some((user) => user.id === value && !user.disabled))
+        )
+            return;
+        if (value !== jellyfinAutoDeleteUserId || jellyfinSettingsStale) {
+            setJellyfinAutoDeleteEnabled(false);
+            setDeleteNowTarget(null);
+        }
+        setJellyfinAutoDeleteUserId(value);
+        setJellyfinBindingRevision(deleteUsersRevision);
+        setJellyfinSettingsStale(false);
+    }
+
+    async function loadJellyfinDeleteUsers() {
+        if (
+            !deletionBindingAvailable ||
+            deletionConnectionDirty ||
+            saving ||
+            saveInFlightRef.current ||
+            !settings?.jellyfinUrl ||
+            !settings.jellyfinApiKey
+        )
+            return;
+        invalidateDeleteUsers();
+        const generation = deleteUsersGeneration.current;
+        const controller = new AbortController();
+        deleteUsersController.current = controller;
+        setJellyfinDeleteUsersLoading(true);
+        try {
+            const response = await api.jellyfin.deletionUsers(controller.signal);
+            if (generation !== deleteUsersGeneration.current || controller.signal.aborted) return;
+            if (
+                typeof response.bindingRevision !== "string" ||
+                !/^[0-9a-f]{64}$/.test(response.bindingRevision) ||
+                response.bindingRevision !== settings.jellyfinAutoDeleteBindingRevision
+            )
+                throw new Error("Deletion connection changed");
+            if (
+                !Array.isArray(response.data) ||
+                !response.data.every(
+                    (user) =>
+                        user &&
+                        typeof user.id === "string" &&
+                        /^[0-9a-f]{32}$/.test(user.id) &&
+                        user.id !== "0".repeat(32) &&
+                        typeof user.name === "string" &&
+                        user.name.trim() &&
+                        typeof user.disabled === "boolean",
+                ) ||
+                new Set(response.data.map((user) => user.id)).size !== response.data.length
+            )
+                throw new Error("Invalid deletion user response");
+            setJellyfinDeleteUsers(response.data);
+            setJellyfinDeleteUsersLoaded(true);
+            setDeleteUsersRevision(response.bindingRevision);
+        } catch {
+            if (generation === deleteUsersGeneration.current && !controller.signal.aborted) {
+                setJellyfinDeleteUsersError(t("settings.jellyfinDeleteUsersFailed"));
+            }
+        } finally {
+            if (generation === deleteUsersGeneration.current) setJellyfinDeleteUsersLoading(false);
+        }
+    }
+
     async function loadJellyfinLibraries() {
         const url = jellyfinUrl.trim();
         const key = jellyfinApiKey.trim();
@@ -306,6 +493,7 @@ export default function SettingsPage() {
 
     async function handleSave(e?: React.FormEvent) {
         if (e) e.preventDefault();
+        if (saveInFlightRef.current) return;
 
         // Frontend validation
         const interval = Number(syncIntervalMinutes);
@@ -328,17 +516,39 @@ export default function SettingsPage() {
             return;
         }
 
+        saveInFlightRef.current = true;
+        invalidateDeleteUsers();
+        setDeleteNowTarget(null);
         try {
-            await updateSettings({
+            const saved = await updateSettings({
                 displayLanguage: langTrimmed,
                 syncIntervalMinutes: interval,
                 httpProxy: proxyValue || null,
-                jellyfinUrl: jellyfinUrl.trim() || null,
-                jellyfinApiKey: jellyfinApiKey.trim() || null,
-                jellyfinAutoDeleteLibraryIds: jellyfinAutoDeleteIds,
-                jellyfinAutoDeleteEnabled,
+                // Generic edits may still be saved without replaying stale Jellyfin fields.
+                ...(jellyfinSettingsStale
+                    ? {}
+                    : {
+                          jellyfinUrl: jellyfinUrl.trim() || null,
+                          jellyfinApiKey: jellyfinApiKey.trim() || null,
+                          jellyfinAutoDeleteLibraryIds: jellyfinAutoDeleteIds,
+                          jellyfinAutoDeleteUserId: deletionConnectionDirty
+                              ? null
+                              : jellyfinAutoDeleteUserId || null,
+                          jellyfinAutoDeleteBindingRevision: jellyfinBindingRevision,
+                          jellyfinAutoDeleteEnabled: Boolean(
+                              jellyfinAutoDeleteEnabled && canEnableDeletion,
+                          ),
+                      }),
                 notificationEventTypes: notifEventTypes,
             });
+            deletionSettingsSnapshotRef.current = deletionSettingsSnapshot(saved.data);
+            setJellyfinSettingsStale(false);
+            setJellyfinAutoDeleteIds(saved.data.jellyfinAutoDeleteLibraryIds ?? []);
+            setJellyfinUrl(saved.data.jellyfinUrl ?? "");
+            setJellyfinApiKey(saved.data.jellyfinApiKey ?? "");
+            setJellyfinAutoDeleteUserId(saved.data.jellyfinAutoDeleteUserId ?? "");
+            setJellyfinBindingRevision(saved.data.jellyfinAutoDeleteBindingRevision ?? null);
+            setJellyfinAutoDeleteEnabled(saved.data.jellyfinAutoDeleteEnabled ?? false);
             hasSeededRef.current = false;
             setLocale(langTrimmed);
             toast(t("settings.saveSuccess"), "success");
@@ -348,6 +558,8 @@ export default function SettingsPage() {
                 label: t("common.retry"),
                 onClick: () => handleSave(),
             });
+        } finally {
+            saveInFlightRef.current = false;
         }
     }
 
@@ -388,6 +600,11 @@ export default function SettingsPage() {
 
     function handleDeleteNowConfirm() {
         if (!deleteNowTarget) return;
+        if (!deletionBindingReady || saveInFlightRef.current) {
+            setDeleteNowTarget(null);
+            toast(t("settings.jellyfinDeleteSaveBinding"), "error");
+            return;
+        }
         const { id } = deleteNowTarget;
         deleteNow(id, {
             onSuccess: (res) => {
@@ -514,9 +731,26 @@ export default function SettingsPage() {
                                     {activeTab === "jellyfin" && (
                                         <JellyfinTab
                                             jellyfinUrl={jellyfinUrl}
-                                            setJellyfinUrl={setJellyfinUrl}
+                                            setJellyfinUrl={changeJellyfinUrl}
                                             jellyfinApiKey={jellyfinApiKey}
-                                            setJellyfinApiKey={setJellyfinApiKey}
+                                            setJellyfinApiKey={changeJellyfinApiKey}
+                                            connectionSaving={saving}
+                                            deletionBindingAvailable={deletionBindingAvailable}
+                                            deletionConnectionDirty={deletionConnectionDirty}
+                                            jellyfinAutoDeleteUserId={jellyfinAutoDeleteUserId}
+                                            setJellyfinAutoDeleteUserId={changeJellyfinDeleteUser}
+                                            jellyfinDeleteUsers={jellyfinDeleteUsers}
+                                            jellyfinDeleteUsersLoading={jellyfinDeleteUsersLoading}
+                                            jellyfinDeleteUsersLoaded={jellyfinDeleteUsersLoaded}
+                                            jellyfinDeleteUsersError={
+                                                jellyfinDeleteUsersError ??
+                                                (jellyfinSettingsStale
+                                                    ? t("settings.jellyfinDeleteSettingsChanged")
+                                                    : null)
+                                            }
+                                            loadJellyfinDeleteUsers={loadJellyfinDeleteUsers}
+                                            canEnableDeletion={canEnableDeletion}
+                                            deletionBindingReady={deletionBindingReady}
                                             jellyfinLibraries={jellyfinLibraries}
                                             jellyfinLibrariesLoading={jellyfinLibrariesLoading}
                                             loadJellyfinLibraries={loadJellyfinLibraries}
@@ -667,6 +901,151 @@ export default function SettingsPage() {
                             gap: "12px",
                         }}
                     >
+                        <div
+                            style={{
+                                borderRadius: "var(--radius-lg)",
+                                padding: "16px",
+                                background: "var(--color-surface)",
+                                border: "1px solid var(--color-border-subtle)",
+                            }}
+                        >
+                            <div
+                                style={{
+                                    fontSize: "13px",
+                                    fontWeight: 700,
+                                    color: "var(--color-text)",
+                                }}
+                            >
+                                Trakt 授权
+                            </div>
+                            <p
+                                style={{
+                                    margin: "6px 0 12px",
+                                    fontSize: "12px",
+                                    lineHeight: 1.55,
+                                    color: "var(--color-text-muted)",
+                                }}
+                            >
+                                使用独立设备授权链，避免与其他同步服务竞争 refresh token。
+                            </p>
+                            {traktDeviceAuth ? (
+                                <div style={{ display: "grid", gap: "9px" }}>
+                                    <div
+                                        style={{
+                                            padding: "10px 12px",
+                                            borderRadius: "10px",
+                                            background: "var(--color-surface-2)",
+                                            border: "1px solid var(--color-border-subtle)",
+                                        }}
+                                    >
+                                        <div
+                                            style={{
+                                                fontSize: "11px",
+                                                color: "var(--color-text-muted)",
+                                            }}
+                                        >
+                                            在 Trakt 输入此代码
+                                        </div>
+                                        <div
+                                            style={{
+                                                marginTop: "5px",
+                                                fontSize: "18px",
+                                                fontWeight: 800,
+                                                letterSpacing: "0.12em",
+                                                color: "var(--color-text)",
+                                            }}
+                                        >
+                                            {traktDeviceAuth.userCode}
+                                        </div>
+                                    </div>
+                                    <a
+                                        href={traktDeviceAuth.verificationUrl}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        style={{ color: "var(--color-accent)", fontSize: "12px" }}
+                                    >
+                                        打开 Trakt 激活页面
+                                    </a>
+                                    <button
+                                        type="button"
+                                        onClick={async () => {
+                                            setTraktAuthorizing(true);
+                                            try {
+                                                const result =
+                                                    await api.auth.trakt.pollDeviceAuth();
+                                                if (result.status === "authorized") {
+                                                    setTraktDeviceAuth(null);
+                                                    toast(
+                                                        `Trakt 已连接：${result.traktUsername ?? "已授权"}`,
+                                                        "success",
+                                                    );
+                                                } else {
+                                                    toast("尚未在 Trakt 完成授权", "error");
+                                                }
+                                            } catch (error) {
+                                                toast(
+                                                    error instanceof Error
+                                                        ? error.message
+                                                        : "Trakt 授权失败",
+                                                    "error",
+                                                );
+                                            } finally {
+                                                setTraktAuthorizing(false);
+                                            }
+                                        }}
+                                        disabled={traktAuthorizing}
+                                        style={{
+                                            padding: "8px 10px",
+                                            border: "none",
+                                            borderRadius: "8px",
+                                            background: "var(--color-accent)",
+                                            color: "#fff",
+                                            fontSize: "12px",
+                                            fontWeight: 700,
+                                            cursor: traktAuthorizing ? "wait" : "pointer",
+                                        }}
+                                    >
+                                        {traktAuthorizing ? "正在确认…" : "我已完成授权"}
+                                    </button>
+                                </div>
+                            ) : (
+                                <button
+                                    type="button"
+                                    disabled={traktAuthorizing}
+                                    onClick={async () => {
+                                        setTraktAuthorizing(true);
+                                        try {
+                                            setTraktDeviceAuth(
+                                                await api.auth.trakt.startDeviceAuth(),
+                                            );
+                                        } catch (error) {
+                                            toast(
+                                                error instanceof Error
+                                                    ? error.message
+                                                    : "无法启动 Trakt 授权",
+                                                "error",
+                                            );
+                                        } finally {
+                                            setTraktAuthorizing(false);
+                                        }
+                                    }}
+                                    style={{
+                                        width: "100%",
+                                        padding: "8px 10px",
+                                        border: "1px solid var(--color-border-subtle)",
+                                        borderRadius: "8px",
+                                        background: "var(--color-surface-2)",
+                                        color: "var(--color-text)",
+                                        fontSize: "12px",
+                                        fontWeight: 700,
+                                        cursor: traktAuthorizing ? "wait" : "pointer",
+                                    }}
+                                >
+                                    重新授权 Trakt
+                                </button>
+                            )}
+                        </div>
+
                         {/* Sync status card */}
                         <div
                             style={{

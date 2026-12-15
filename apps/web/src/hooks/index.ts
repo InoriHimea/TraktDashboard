@@ -4,6 +4,7 @@ import { queryKeys } from "../lib/queryKeys";
 import type {
     AuthStatus,
     ShowProgress,
+    PaginatedResponse,
     SyncState,
     SyncDebugState,
     StatsOverview,
@@ -107,11 +108,17 @@ export function useSyncDebug(enabled: boolean) {
     });
 }
 
-// Task 4.3: Accept pagination params, include in queryKey
-export function useShowsProgress(filter: string, search: string, limit = 50, offset = 0) {
-    return useQuery<ShowProgress[]>({
-        queryKey: queryKeys.showsProgress.list(filter, search, limit, offset),
-        queryFn: () => api.shows.progress(filter, search, limit, offset).then((r) => r.data),
+// Infinite list: fetches pages of 50 until the API total is exhausted,
+// so shows beyond the first page (e.g. 180+ watched shows) are reachable.
+export function useShowsProgress(filter: string, search: string, limit = 50) {
+    return useInfiniteQuery<PaginatedResponse<ShowProgress>>({
+        queryKey: [...queryKeys.showsProgress.all, filter, search, limit, "infinite"],
+        queryFn: ({ pageParam }) => api.shows.progress(filter, search, limit, pageParam as number),
+        getNextPageParam: (lastPage, allPages) => {
+            const loaded = allPages.reduce((n, p) => n + p.data.length, 0);
+            return loaded < lastPage.total ? loaded : undefined;
+        },
+        initialPageParam: 0,
         staleTime: 1000 * 60,
     });
 }
@@ -278,10 +285,15 @@ export function useResetProgress(showId: number) {
 
 // ─── Movie Hooks ──────────────────────────────────────────────────────────────
 
-export function useMoviesProgress(filter: string, search: string, limit = 50, offset = 0) {
-    return useQuery<MovieProgress[]>({
-        queryKey: queryKeys.moviesProgress.list(filter, search, limit, offset),
-        queryFn: () => api.movies.progress(filter, search, limit, offset).then((r) => r.data),
+export function useMoviesProgress(filter: string, search: string, limit = 50) {
+    return useInfiniteQuery<PaginatedResponse<MovieProgress>>({
+        queryKey: [...queryKeys.moviesProgress.all, filter, search, limit, "infinite"],
+        queryFn: ({ pageParam }) => api.movies.progress(filter, search, limit, pageParam as number),
+        getNextPageParam: (lastPage, allPages) => {
+            const loaded = allPages.reduce((n, p) => n + p.data.length, 0);
+            return loaded < lastPage.total ? loaded : undefined;
+        },
+        initialPageParam: 0,
         staleTime: 1000 * 60,
     });
 }
@@ -866,7 +878,7 @@ export function useRemoveCollectionItem() {
     });
 }
 
-export function useCollectionCapacity() {
+export function useCollectionCapacity(enabled = true) {
     return useQuery<{
         used: number;
         limit: number;
@@ -876,6 +888,7 @@ export function useCollectionCapacity() {
     }>({
         queryKey: queryKeys.collection.capacity,
         queryFn: () => api.collection.capacity().then((r) => r.data),
+        enabled,
         staleTime: 1000 * 60 * 10,
     });
 }

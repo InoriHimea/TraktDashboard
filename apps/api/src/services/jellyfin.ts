@@ -14,28 +14,41 @@ export interface JellyfinConfig {
     apiKey: string;
 }
 
-function jellyfinFetch(cfg: JellyfinConfig, path: string, init?: RequestInit) {
+export function jellyfinFetch(cfg: JellyfinConfig, path: string, init?: RequestInit) {
     const base = cfg.url.replace(/\/$/, "");
     return fetch(`${base}${path}`, {
         ...init,
         headers: {
-            "X-Emby-Token": cfg.apiKey,
+            Authorization: `MediaBrowser Client="TraktDashboard", Device="Server", DeviceId="trakt-dashboard", Version="1.0", Token="${cfg.apiKey}"`,
             "Content-Type": "application/json",
             ...(init?.headers ?? {}),
         },
     });
 }
 
+async function listJellyfinUsers(
+    cfg: JellyfinConfig,
+): Promise<Array<{ Id: string; Name: string }>> {
+    const usersRes = await jellyfinFetch(cfg, "/Users");
+    if (!usersRes.ok) throw new Error(`Jellyfin users fetch failed: ${usersRes.status}`);
+    return (await usersRes.json()) as Array<{ Id: string; Name: string }>;
+}
+
+function pickJellyfinUser(users: Array<{ Id: string; Name: string }>): {
+    Id: string;
+    Name: string;
+} {
+    const jellyfinUser = process.env.JELLYFIN_USER;
+    return jellyfinUser ? (users.find((u) => u.Name === jellyfinUser) ?? users[0]) : users[0];
+}
+
 export async function fetchJellyfinLibraries(cfg: JellyfinConfig): Promise<JellyfinLibrary[]> {
     // /Library/VirtualFolders can return empty for non-admin keys or certain Jellyfin builds.
     // Use /Users/{id}/Views instead — it returns the libraries visible to that user.
-    const usersRes = await jellyfinFetch(cfg, "/Users");
-    if (!usersRes.ok) throw new Error(`Jellyfin users fetch failed: ${usersRes.status}`);
-    const users = (await usersRes.json()) as Array<{ Id: string; Name: string }>;
+    const users = await listJellyfinUsers(cfg);
     if (!users.length) return [];
 
-    const jellyfinUser = process.env.JELLYFIN_USER;
-    const user = jellyfinUser ? (users.find((u) => u.Name === jellyfinUser) ?? users[0]) : users[0];
+    const user = pickJellyfinUser(users);
 
     const viewsRes = await jellyfinFetch(cfg, `/Users/${user.Id}/Views`);
     if (!viewsRes.ok) throw new Error(`Jellyfin views fetch failed: ${viewsRes.status}`);
@@ -249,6 +262,161 @@ export async function deleteJellyfinItem(cfg: JellyfinConfig, itemId: string): P
         method: "DELETE",
     });
     if (!res.ok) throw new Error(`Jellyfin delete failed: ${res.status}`);
+}
+
+export interface JellyfinCollectionItem {
+    id: string;
+    type: "Episode" | "Movie";
+    seriesId: string | null;
+    seasonNumber: number | null;
+    episodeNumber: number | null;
+    tmdbId: number | null;
+    dateCreated: Date | null;
+    mediaSources: Array<{
+        container?: string;
+        mediaStreams?: Array<{
+            type?: string;
+            codec?: string;
+            width?: number;
+            height?: number;
+            videoRange?: string;
+            videoRangeType?: string;
+            channels?: number;
+            channelLayout?: string;
+        }>;
+    }>;
+}
+
+export interface JellyfinCollectionInventory {
+    seriesTmdbByJellyfinId: Map<string, number>;
+    episodes: JellyfinCollectionItem[];
+    movies: JellyfinCollectionItem[];
+}
+
+interface RawJellyfinCollectionItem {
+    Id: string;
+    Type: "Episode" | "Movie" | "Series";
+    SeriesId?: string;
+    ParentIndexNumber?: number;
+    IndexNumber?: number;
+    ProviderIds?: Record<string, string>;
+    DateCreated?: string;
+    MediaSources?: Array<{
+        Container?: string;
+        MediaStreams?: Array<{
+            Type?: string;
+            Codec?: string;
+            Width?: number;
+            Height?: number;
+            VideoRange?: string;
+            VideoRangeType?: string;
+            Channels?: number;
+            ChannelLayout?: string;
+        }>;
+    }>;
+}
+
+function parseJellyfinCollectionItem(item: RawJellyfinCollectionItem): JellyfinCollectionItem {
+    const tmdbId = Number(item.ProviderIds?.Tmdb);
+    const dateCreated = item.DateCreated ? new Date(item.DateCreated) : null;
+    return {
+        id: item.Id,
+        type: item.Type as "Episode" | "Movie",
+        seriesId: item.SeriesId ?? null,
+        seasonNumber: item.ParentIndexNumber ?? null,
+        episodeNumber: item.IndexNumber ?? null,
+        tmdbId: Number.isSafeInteger(tmdbId) && tmdbId > 0 ? tmdbId : null,
+        dateCreated: dateCreated && !Number.isNaN(dateCreated.getTime()) ? dateCreated : null,
+        mediaSources: (item.MediaSources ?? []).map((source) => ({
+            container: source.Container,
+            mediaStreams: source.MediaStreams?.map((stream) => ({
+                type: stream.Type,
+                codec: stream.Codec,
+                width: stream.Width,
+                height: stream.Height,
+                videoRange: stream.VideoRange,
+                videoRangeType: stream.VideoRangeType,
+                channels: stream.Channels,
+                channelLayout: stream.ChannelLayout,
+            })),
+        })),
+    };
+}
+
+async function fetchJellyfinCollectionPage(
+    cfg: JellyfinConfig,
+    type: "Series" | "Episode" | "Movie",
+    startIndex: number,
+    userId: string,
+): Promise<{ items: RawJellyfinCollectionItem[]; total: number }> {
+    const params = new URLSearchParams({
+        IncludeItemTypes: type,
+        Recursive: "true",
+        Fields: "ProviderIds,MediaSources,DateCreated",
+        StartIndex: String(startIndex),
+        Limit: "500",
+        UserId: userId,
+    });
+    const res = await jellyfinFetch(cfg, `/Items?${params}`);
+    if (!res.ok) throw new Error(`Jellyfin collection ${type} fetch failed: ${res.status}`);
+    const data = (await res.json()) as {
+        Items?: RawJellyfinCollectionItem[];
+        TotalRecordCount?: number;
+    };
+    return { items: data.Items ?? [], total: data.TotalRecordCount ?? 0 };
+}
+
+async function fetchAllJellyfinCollectionItems(
+    cfg: JellyfinConfig,
+    type: "Series" | "Episode" | "Movie",
+    userId: string,
+): Promise<RawJellyfinCollectionItem[]> {
+    const items: RawJellyfinCollectionItem[] = [];
+    for (let startIndex = 0; ; ) {
+        const page = await fetchJellyfinCollectionPage(cfg, type, startIndex, userId);
+        items.push(...page.items);
+        if (items.length >= page.total) return items;
+        if (page.items.length === 0) {
+            throw new Error(
+                `Jellyfin collection ${type} pagination stopped before all items were returned`,
+            );
+        }
+        startIndex += page.items.length;
+    }
+}
+
+export async function fetchJellyfinCollectionInventory(
+    cfg: JellyfinConfig,
+): Promise<JellyfinCollectionInventory> {
+    // Query through a real user's view (the one the web UI shows): items living under a
+    // folder that is orphaned from the library tree (e.g. a merged-in location Jellyfin
+    // never re-parented) are invisible to the server-wide /Items view but present in the
+    // user view, so the user-scoped query is the source of truth for "what the user has".
+    const users = await listJellyfinUsers(cfg);
+    if (!users.length) throw new Error("Jellyfin returned no users");
+    const userId = pickJellyfinUser(users).Id;
+    const [series, episodes, movies] = await Promise.all([
+        fetchAllJellyfinCollectionItems(cfg, "Series", userId),
+        fetchAllJellyfinCollectionItems(cfg, "Episode", userId),
+        fetchAllJellyfinCollectionItems(cfg, "Movie", userId),
+    ]);
+    const seriesTmdbByJellyfinId = new Map<string, number>();
+    for (const item of series) {
+        const tmdbId = Number(item.ProviderIds?.Tmdb);
+        if (Number.isSafeInteger(tmdbId) && tmdbId > 0) {
+            seriesTmdbByJellyfinId.set(item.Id, tmdbId);
+        }
+    }
+    return {
+        seriesTmdbByJellyfinId,
+        // Jellyfin's /Items?IncludeItemTypes=Movie also returns BoxSet collection containers
+        // (paths like .../collections/xxx [boxset]) whose provider id is a TMDB collection id,
+        // not a movie id — those would always fail the TMDB lookup and count as skipped.
+        episodes: episodes
+            .filter((item) => item.Type === "Episode")
+            .map(parseJellyfinCollectionItem),
+        movies: movies.filter((item) => item.Type === "Movie").map(parseJellyfinCollectionItem),
+    };
 }
 
 // ─── Active Sessions (now-playing) ───────────────────────────────────────────

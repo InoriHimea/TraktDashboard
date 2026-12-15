@@ -16,7 +16,6 @@ import { and, eq, gt, inArray, isNotNull, isNull, lte, not, sql } from "drizzle-
 import {
     fetchJellyfinSeriesTmdbMap,
     fetchJellyfinMoviesTmdbMap,
-    findJellyfinSeasonIdBySeriesId,
     deleteJellyfinItem,
     type JellyfinConfig,
 } from "../services/jellyfin.js";
@@ -31,6 +30,12 @@ import {
     annotate500Error,
     DEFER_AFTER_500_DAYS,
 } from "./jellyfin-auto-delete-rules.js";
+import { DeleteSafetyError } from "./jellyfin-delete-evidence.js";
+import {
+    prepareDeletion,
+    executeDeletionPlan,
+    type DeletionTarget,
+} from "./jellyfin-delete-preflight.js";
 
 interface DeferTarget {
     showId?: number | null;
@@ -78,14 +83,47 @@ async function deferEntryAfter500(
     }
 }
 
-// Shared failure handling for the four delete sites: classify the error, annotate
-// 500s (see annotate500Error), and report whether the caller should auto-defer.
-function classifyDeleteError(e: unknown): { errorMessage: string; shouldDefer: boolean } {
+// Preparation/read failures and safety errors are not upstream delete failures:
+// retain the queue, use a controlled audit message, and never turn them into a 500 defer.
+function classifyDeleteError(
+    e: unknown,
+    preparationFailed: boolean,
+): {
+    errorMessage: string;
+    shouldDefer: boolean;
+    retainQueue: boolean;
+} {
+    if (preparationFailed || e instanceof DeleteSafetyError) {
+        return {
+            errorMessage: "Jellyfin deletion blocked by safety checks; queue entry retained",
+            shouldDefer: false,
+            retainQueue: true,
+        };
+    }
     const raw = e instanceof Error ? e.message : String(e);
     if (parseJellyfinDeleteStatus(raw) === 500) {
-        return { errorMessage: annotate500Error(500), shouldDefer: true };
+        return { errorMessage: annotate500Error(500), shouldDefer: true, retainQueue: false };
     }
-    return { errorMessage: raw, shouldDefer: false };
+    return { errorMessage: raw, shouldDefer: false, retainQueue: false };
+}
+
+async function canQueueDeletion(
+    db: ReturnType<typeof getDb>,
+    cfg: JellyfinConfig,
+    userId: number,
+    libraryIds: string[],
+    target: DeletionTarget,
+): Promise<boolean> {
+    try {
+        await prepareDeletion(db, cfg, userId, libraryIds, target, { requireEnabled: true });
+        return true;
+    } catch {
+        // A single unreadable or unsafe candidate must not abort the remaining batch.
+        console.warn(
+            `[jellyfin-delete] Skipped unverified queue candidate (TMDB ${target.tmdbId}) for user ${userId}`,
+        );
+        return false;
+    }
 }
 
 /**
@@ -142,9 +180,8 @@ export interface AutoDeleteResult {
 export type DeleteNowStatus = "deleted" | "not_found" | "failed" | "no-jellyfin-config";
 
 /**
- * Deletes one queue entry right now, bypassing the daily schedule (N5-T02). Shares the
- * single-item deletion logic Phase 2 uses, but resolves the series map for just this one
- * show instead of the whole library — cheap for a one-off, on-demand action.
+ * Deletes one queue entry right now, bypassing only the automatic schedule/enabled
+ * flag. The same queue-bound safety evidence and leaf-only execution apply as in Phase 2.
  */
 export async function deleteQueueEntryNow(
     userId: number,
@@ -184,58 +221,59 @@ export async function deleteQueueEntryNow(
         .where(and(eq(jellyfinDeleteQueue.id, queueId), eq(jellyfinDeleteQueue.userId, userId)));
     if (!queueRow) return { status: "not_found" };
 
-    let tmdbId: number | null;
-    let title: string;
-    if (queueRow.showId !== null) {
-        const [show] = await db
-            .select({ tmdbId: shows.tmdbId, title: shows.title })
-            .from(shows)
-            .where(eq(shows.id, queueRow.showId));
-        if (!show) return { status: "not_found" };
-        tmdbId = show.tmdbId;
-        title = show.title;
-    } else if (queueRow.movieId !== null) {
-        const [movie] = await db
-            .select({ tmdbId: movies.tmdbId, title: movies.title })
-            .from(movies)
-            .where(eq(movies.id, queueRow.movieId));
-        if (!movie) return { status: "not_found" };
-        tmdbId = movie.tmdbId;
-        title = movie.title;
-    } else {
-        return { status: "not_found" };
-    }
-
     const cfg: JellyfinConfig = {
         url: user.jellyfinUrl,
         apiKey: decryptToken(user.jellyfinApiKey, resolveApiSecret()),
     };
 
-    let status: "deleted" | "not_found" | "failed" = "not_found";
+    let title = `Queue entry ${queueRow.id}`;
+    let status: "deleted" | "failed" = "failed";
     let errorMessage: string | null = null;
+    let retainQueue = false;
+    let planPrepared = false;
     try {
-        let targetId: string | null = null;
+        let tmdbId: number | null = null;
         if (queueRow.showId !== null) {
-            const seriesMap = await fetchJellyfinSeriesTmdbMap(cfg, autoDeleteIds);
-            const seriesId = seriesMap.get(String(tmdbId)) ?? null;
-            targetId =
-                queueRow.seasonNumber === null
-                    ? seriesId
-                    : seriesId
-                      ? await findJellyfinSeasonIdBySeriesId(cfg, seriesId, queueRow.seasonNumber)
-                      : null;
-        } else {
-            const movieMap = await fetchJellyfinMoviesTmdbMap(cfg, autoDeleteIds);
-            targetId = movieMap.get(String(tmdbId)) ?? null;
+            const [show] = await db
+                .select({ tmdbId: shows.tmdbId, title: shows.title })
+                .from(shows)
+                .where(eq(shows.id, queueRow.showId));
+            if (!show) throw new DeleteSafetyError("Queue target show metadata is missing");
+            tmdbId = show.tmdbId;
+            title = show.title;
+        } else if (queueRow.movieId !== null) {
+            const [movie] = await db
+                .select({ tmdbId: movies.tmdbId, title: movies.title })
+                .from(movies)
+                .where(eq(movies.id, queueRow.movieId));
+            if (!movie) throw new DeleteSafetyError("Queue target movie metadata is missing");
+            tmdbId = movie.tmdbId;
+            title = movie.title;
         }
-        if (targetId) {
-            await deleteJellyfinItem(cfg, targetId);
-            status = "deleted";
-        }
+        if (tmdbId === null) throw new DeleteSafetyError("Queue target TMDB ID is missing");
+
+        const plan = await prepareDeletion(
+            db,
+            cfg,
+            userId,
+            autoDeleteIds,
+            {
+                showId: queueRow.showId,
+                movieId: queueRow.movieId,
+                tmdbId,
+                seasonNumber: queueRow.seasonNumber,
+            },
+            { queueId: queueRow.id, requireEnabled: false },
+        );
+        if (plan.leaves.length === 0) throw new DeleteSafetyError("Deletion plan has no leaves");
+        planPrepared = true;
+        await executeDeletionPlan(plan, (id) => deleteJellyfinItem(cfg, id));
+        status = "deleted";
     } catch (e) {
         status = "failed";
-        const classified = classifyDeleteError(e);
+        const classified = classifyDeleteError(e, !planPrepared);
         errorMessage = classified.errorMessage;
+        retainQueue = classified.retainQueue;
         if (classified.shouldDefer) {
             await deferEntryAfter500(db, userId, {
                 showId: queueRow.showId,
@@ -255,19 +293,20 @@ export async function deleteQueueEntryNow(
         errorMessage,
     });
 
-    // Whole-show deletion also clears any stray season entries for the same show,
-    // matching Phase 2's behavior.
-    if (queueRow.showId !== null && queueRow.seasonNumber === null) {
-        await db
-            .delete(jellyfinDeleteQueue)
-            .where(
-                and(
-                    eq(jellyfinDeleteQueue.userId, userId),
-                    eq(jellyfinDeleteQueue.showId, queueRow.showId),
-                ),
-            );
-    } else {
-        await db.delete(jellyfinDeleteQueue).where(eq(jellyfinDeleteQueue.id, queueRow.id));
+    // A safety block must preserve this entry and every sibling season entry.
+    if (!retainQueue) {
+        if (queueRow.showId !== null && queueRow.seasonNumber === null) {
+            await db
+                .delete(jellyfinDeleteQueue)
+                .where(
+                    and(
+                        eq(jellyfinDeleteQueue.userId, userId),
+                        eq(jellyfinDeleteQueue.showId, queueRow.showId),
+                    ),
+                );
+        } else {
+            await db.delete(jellyfinDeleteQueue).where(eq(jellyfinDeleteQueue.id, queueRow.id));
+        }
     }
 
     return { status, errorMessage: errorMessage ?? undefined };
@@ -390,26 +429,42 @@ async function processUser(
     // Delete whole shows first; track which showIds were handled so we skip stray season entries
     const handledShowIds = new Set<number>();
     for (const entry of wholeShowEntries) {
-        let status: "deleted" | "not_found" | "failed" = "not_found";
+        let status: "deleted" | "failed" = "failed";
         let errorMessage: string | null = null;
+        let retainQueue = false;
+        let planPrepared = false;
         try {
-            const seriesId = seriesMap.get(String(entry.tmdbId));
-            if (seriesId) {
-                await deleteJellyfinItem(cfg, seriesId);
-                status = "deleted";
-                // Drop it from the snapshot so this run's Phase 1a existence check doesn't
-                // see the stale entry and immediately re-queue the just-deleted show
-                // (which would log a misleading "not_found" tomorrow).
-                seriesMap.delete(String(entry.tmdbId));
-            }
-            console.log(
-                `[jellyfin-delete] ${status === "deleted" ? "Deleted" : "Not found"} series "${entry.title}" (TMDB ${entry.tmdbId}) for user ${userId}`,
+            if (entry.tmdbId === null)
+                throw new DeleteSafetyError("Queue target TMDB ID is missing");
+            const plan = await prepareDeletion(
+                db,
+                cfg,
+                userId,
+                autoDeleteIds,
+                {
+                    showId: entry.showId,
+                    movieId: null,
+                    tmdbId: entry.tmdbId,
+                    seasonNumber: null,
+                },
+                { queueId: entry.id, requireEnabled: true },
             );
-            if (status === "deleted") deleted++;
+            if (plan.leaves.length === 0)
+                throw new DeleteSafetyError("Deletion plan has no leaves");
+            planPrepared = true;
+            await executeDeletionPlan(plan, (id) => deleteJellyfinItem(cfg, id));
+            status = "deleted";
+            // The loose snapshot is only a Phase 1 coarse filter, never a delete target.
+            seriesMap.delete(String(entry.tmdbId));
+            deleted++;
+            console.log(
+                `[jellyfin-delete] Deleted series leaves for "${entry.title}" (TMDB ${entry.tmdbId}) for user ${userId}`,
+            );
         } catch (e) {
             status = "failed";
-            const classified = classifyDeleteError(e);
+            const classified = classifyDeleteError(e, !planPrepared);
             errorMessage = classified.errorMessage;
+            retainQueue = classified.retainQueue;
             if (classified.shouldDefer) {
                 await deferEntryAfter500(db, userId, { showId: entry.showId, seasonNumber: null });
                 exclusionIndex.add({
@@ -431,41 +486,62 @@ async function processUser(
             status,
             errorMessage,
         });
-        // Remove all queue entries for this show (including any stray season entries)
-        await db
-            .delete(jellyfinDeleteQueue)
-            .where(
-                and(
-                    eq(jellyfinDeleteQueue.userId, userId),
-                    eq(jellyfinDeleteQueue.showId, entry.showId),
-                ),
-            );
+        if (!retainQueue) {
+            // Keep the existing cleanup behavior for completed/failed upstream deletes.
+            await db
+                .delete(jellyfinDeleteQueue)
+                .where(
+                    and(
+                        eq(jellyfinDeleteQueue.userId, userId),
+                        eq(jellyfinDeleteQueue.showId, entry.showId),
+                    ),
+                );
+        }
+        // Even a blocked whole-show plan must not fall through to sibling seasons.
         handledShowIds.add(entry.showId);
     }
 
+    // Track successful seasons separately so other seasons may still be queued.
+    const deletedSeasonKeys = new Set<string>();
     // Delete individual seasons
     for (const entry of seasonEntries) {
         if (handledShowIds.has(entry.showId)) continue;
         const season = entry.seasonNumber!;
-        let status: "deleted" | "not_found" | "failed" = "not_found";
+        let status: "deleted" | "failed" = "failed";
         let errorMessage: string | null = null;
+        let retainQueue = false;
+        let planPrepared = false;
         try {
-            const seriesId = seriesMap.get(String(entry.tmdbId));
-            const seasonId = seriesId
-                ? await findJellyfinSeasonIdBySeriesId(cfg, seriesId, season)
-                : null;
-            if (seasonId) {
-                await deleteJellyfinItem(cfg, seasonId);
-                status = "deleted";
-            }
-            console.log(
-                `[jellyfin-delete] ${status === "deleted" ? "Deleted" : "Not found"} S${season} of "${entry.title}" for user ${userId}`,
+            if (entry.tmdbId === null)
+                throw new DeleteSafetyError("Queue target TMDB ID is missing");
+            const plan = await prepareDeletion(
+                db,
+                cfg,
+                userId,
+                autoDeleteIds,
+                {
+                    showId: entry.showId,
+                    movieId: null,
+                    tmdbId: entry.tmdbId,
+                    seasonNumber: season,
+                },
+                { queueId: entry.id, requireEnabled: true },
             );
-            if (status === "deleted") deleted++;
+            if (plan.leaves.length === 0)
+                throw new DeleteSafetyError("Deletion plan has no leaves");
+            planPrepared = true;
+            await executeDeletionPlan(plan, (id) => deleteJellyfinItem(cfg, id));
+            status = "deleted";
+            deletedSeasonKeys.add(`${entry.showId}:${season}`);
+            deleted++;
+            console.log(
+                `[jellyfin-delete] Deleted leaves of S${season} of "${entry.title}" for user ${userId}`,
+            );
         } catch (e) {
             status = "failed";
-            const classified = classifyDeleteError(e);
+            const classified = classifyDeleteError(e, !planPrepared);
             errorMessage = classified.errorMessage;
+            retainQueue = classified.retainQueue;
             if (classified.shouldDefer) {
                 await deferEntryAfter500(db, userId, {
                     showId: entry.showId,
@@ -490,7 +566,9 @@ async function processUser(
             status,
             errorMessage,
         });
-        await db.delete(jellyfinDeleteQueue).where(eq(jellyfinDeleteQueue.id, entry.id));
+        if (!retainQueue) {
+            await db.delete(jellyfinDeleteQueue).where(eq(jellyfinDeleteQueue.id, entry.id));
+        }
     }
 
     // Delete queued movies (N5-T04)
@@ -510,25 +588,42 @@ async function processUser(
     ).map((e) => ({ ...e, movieId: e.movieId! }));
 
     for (const entry of pendingMovieEntries) {
-        let status: "deleted" | "not_found" | "failed" = "not_found";
+        let status: "deleted" | "failed" = "failed";
         let errorMessage: string | null = null;
+        let retainQueue = false;
+        let planPrepared = false;
         try {
-            const itemId = movieMap.get(String(entry.tmdbId));
-            if (itemId) {
-                await deleteJellyfinItem(cfg, itemId);
-                status = "deleted";
-                // Same stale-snapshot guard as the series branch: keep Phase 1c from
-                // re-queueing the movie this run just deleted.
-                movieMap.delete(String(entry.tmdbId));
-            }
-            console.log(
-                `[jellyfin-delete] ${status === "deleted" ? "Deleted" : "Not found"} movie "${entry.title}" (TMDB ${entry.tmdbId}) for user ${userId}`,
+            if (entry.tmdbId === null)
+                throw new DeleteSafetyError("Queue target TMDB ID is missing");
+            const plan = await prepareDeletion(
+                db,
+                cfg,
+                userId,
+                autoDeleteIds,
+                {
+                    showId: null,
+                    movieId: entry.movieId,
+                    tmdbId: entry.tmdbId,
+                    seasonNumber: null,
+                },
+                { queueId: entry.id, requireEnabled: true },
             );
-            if (status === "deleted") deleted++;
+            if (plan.leaves.length === 0)
+                throw new DeleteSafetyError("Deletion plan has no leaves");
+            planPrepared = true;
+            await executeDeletionPlan(plan, (id) => deleteJellyfinItem(cfg, id));
+            status = "deleted";
+            // Same stale-snapshot guard as the series branch for Phase 1c.
+            movieMap.delete(String(entry.tmdbId));
+            deleted++;
+            console.log(
+                `[jellyfin-delete] Deleted movie leaf for "${entry.title}" (TMDB ${entry.tmdbId}) for user ${userId}`,
+            );
         } catch (e) {
             status = "failed";
-            const classified = classifyDeleteError(e);
+            const classified = classifyDeleteError(e, !planPrepared);
             errorMessage = classified.errorMessage;
+            retainQueue = classified.retainQueue;
             if (classified.shouldDefer) {
                 await deferEntryAfter500(db, userId, {
                     movieId: entry.movieId,
@@ -553,7 +648,9 @@ async function processUser(
             status,
             errorMessage,
         });
-        await db.delete(jellyfinDeleteQueue).where(eq(jellyfinDeleteQueue.id, entry.id));
+        if (!retainQueue) {
+            await db.delete(jellyfinDeleteQueue).where(eq(jellyfinDeleteQueue.id, entry.id));
+        }
     }
 
     // ── Phase 1: queue newly eligible shows/seasons/movies ───────────────────────
@@ -583,7 +680,17 @@ async function processUser(
         // Skip shows that don't actually exist in one of the user's auto-delete libraries —
         // otherwise they'd be badged as "pending delete" even though there's nothing to
         // delete, and Phase 2 would later log a misleading "not_found" for them.
-        if (!seriesMap.has(String(show.tmdbId))) continue;
+        if (show.tmdbId === null || !seriesMap.has(String(show.tmdbId))) continue;
+        if (
+            !(await canQueueDeletion(db, cfg, userId, autoDeleteIds, {
+                showId: show.showId,
+                movieId: null,
+                tmdbId: show.tmdbId,
+                seasonNumber: null,
+            }))
+        ) {
+            continue;
+        }
 
         const inserted = await db
             .insert(jellyfinDeleteQueue)
@@ -675,13 +782,19 @@ async function processUser(
         for (const stat of seasonStats) {
             if (isSeasonEligible(stat, nowMs)) {
                 if (exclusionIndex.isSeasonExcluded(stat.showId, stat.seasonNumber)) continue;
-                // Same existence guard as the whole-show branch above: only queue a season
-                // that's actually resolvable in Jellyfin within the scoped libraries.
-                const seriesId = seriesMap.get(String(stat.tmdbId));
-                const seasonId = seriesId
-                    ? await findJellyfinSeasonIdBySeriesId(cfg, seriesId, stat.seasonNumber)
-                    : null;
-                if (!seasonId) continue;
+                if (deletedSeasonKeys.has(`${stat.showId}:${stat.seasonNumber}`)) continue;
+                // Only a coarse library-presence filter; preflight resolves safe leaves.
+                if (stat.tmdbId === null || !seriesMap.has(String(stat.tmdbId))) continue;
+                if (
+                    !(await canQueueDeletion(db, cfg, userId, autoDeleteIds, {
+                        showId: stat.showId,
+                        movieId: null,
+                        tmdbId: stat.tmdbId,
+                        seasonNumber: stat.seasonNumber,
+                    }))
+                ) {
+                    continue;
+                }
 
                 const inserted = await db
                     .insert(jellyfinDeleteQueue)
@@ -726,6 +839,16 @@ async function processUser(
         if (exclusionIndex.excludedMovieIds.has(movie.movieId)) continue;
         if (movie.tmdbId === null || !movieMap.has(String(movie.tmdbId))) continue;
         if (!isMovieEligible(movie.lastWatchedAt, movieNowMs)) continue;
+        if (
+            !(await canQueueDeletion(db, cfg, userId, autoDeleteIds, {
+                showId: null,
+                movieId: movie.movieId,
+                tmdbId: movie.tmdbId,
+                seasonNumber: null,
+            }))
+        ) {
+            continue;
+        }
 
         const inserted = await db
             .insert(jellyfinDeleteQueue)

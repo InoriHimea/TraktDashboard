@@ -2,6 +2,8 @@ name: trakt-dashboard
 
 # ⚠️  Required environment variables — copy .env.example to .env and fill in values:
 #   POSTGRES_PASSWORD   strong password for the database
+#   POSTGRES_DATA_DIR   verified existing host directory (no automatic volume migration)
+#   REDIS_DATA_DIR      verified existing host directory for KeyDB
 #   TRAKT_CLIENT_ID     Trakt OAuth application client ID
 #   TRAKT_CLIENT_SECRET Trakt OAuth application client secret
 #   TMDB_API_KEY        TMDB v3 API key
@@ -19,7 +21,12 @@ services:
             POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Please set POSTGRES_PASSWORD in your .env file}
             POSTGRES_DB: ${POSTGRES_DB:-trakt_dashboard}
         volumes:
-            - postgres_data:/var/lib/postgresql/data
+            # Existing deployments must select their verified data directory; never copy/move it here.
+            - type: bind
+              source: ${POSTGRES_DATA_DIR:?Set an existing absolute PostgreSQL data directory}
+              target: /var/lib/postgresql/data
+              bind:
+                  create_host_path: false
         ports:
             # Bind to loopback only — do not expose the database to the network
             - "127.0.0.1:5432:5432"
@@ -47,7 +54,11 @@ services:
         # volatile-lru: only evict keys that have a TTL set, protecting persistent data
         command: keydb-server --appendonly yes --maxmemory 128mb --maxmemory-policy volatile-lru
         volumes:
-            - redis_data:/data
+            - type: bind
+              source: ${REDIS_DATA_DIR:?Set an existing absolute KeyDB data directory}
+              target: /data
+              bind:
+                  create_host_path: false
         ports:
             # Bind to loopback only — do not expose Redis to the network
             - "127.0.0.1:6379:6379"
@@ -73,12 +84,20 @@ services:
             TRAKT_CLIENT_ID: ${TRAKT_CLIENT_ID}
             TRAKT_CLIENT_SECRET: ${TRAKT_CLIENT_SECRET}
             TRAKT_REDIRECT_URI: ${TRAKT_REDIRECT_URI:-http://localhost/auth/callback}
+            TRAKT_AUTH_MODE: ${TRAKT_AUTH_MODE:-}
             TMDB_API_KEY: ${TMDB_API_KEY}
             TVDB_API_KEY: ${TVDB_API_KEY}
             API_PORT: 3001
+            API_STARTUP_MODE: ${API_STARTUP_MODE:-}
             API_SECRET: ${API_SECRET}
             FRONTEND_URL: ${FRONTEND_URL:-http://localhost}
+            RSS_NAS_ALLOWED_ORIGINS: ${RSS_NAS_ALLOWED_ORIGINS:-}
+            RSS_FEED_ALLOWED_ORIGINS: ${RSS_FEED_ALLOWED_ORIGINS:-}
+            RSS_MANUAL_PAUSE_ENABLED: "${RSS_MANUAL_PAUSE_ENABLED:-false}"
+            RSS_LIFECYCLE_DRY_RUN_ENABLED: "${RSS_LIFECYCLE_DRY_RUN_ENABLED:-false}"
             SYNC_INTERVAL_MINUTES: ${SYNC_INTERVAL_MINUTES:-15}
+            # 仅控制 Collection 定时注册，不是所有后台任务的停写开关。
+            JELLYFIN_COLLECTION_SCHEDULER_ENABLED: "${JELLYFIN_COLLECTION_SCHEDULER_ENABLED:-true}"
             NODE_ENV: production
             # Optional HTTP proxy for TMDB/Trakt access
             HTTP_PROXY: ${HTTP_PROXY:-}
@@ -113,7 +132,3 @@ services:
             timeout: 5s
             retries: 3
             start_period: 10s
-
-volumes:
-    postgres_data:
-    redis_data:

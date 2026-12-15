@@ -113,7 +113,7 @@ describe("CollectionPage", () => {
             renderPage();
             expect(screen.getByText("媒体库暂无内容")).toBeInTheDocument();
             expect(
-                screen.getByText("点击『从 Trakt 同步』将远程媒体库拉取到本地"),
+                screen.getByText("点击『从 Jellyfin 同步』将本地媒体库写入账本"),
             ).toBeInTheDocument();
             expect(screen.getByText("共 0 件")).toBeInTheDocument();
         });
@@ -172,12 +172,12 @@ describe("CollectionPage", () => {
         });
     });
 
-    it("triggers a sync from Trakt", () => {
+    it("triggers a sync from Jellyfin", () => {
         mockUseCollection.mockReturnValue({ data: [], isLoading: false } as never);
         const mutate = vi.fn();
         mockUseSyncCollection.mockReturnValue({ mutate, isPending: false } as never);
         renderPage();
-        fireEvent.click(screen.getByTitle("从 Trakt 同步"));
+        fireEvent.click(screen.getByTitle("从 Jellyfin 同步"));
         expect(mutate).toHaveBeenCalled();
     });
 
@@ -185,7 +185,7 @@ describe("CollectionPage", () => {
         mockUseCollection.mockReturnValue({ data: [], isLoading: false } as never);
         mockUseSyncCollection.mockReturnValue({ mutate: vi.fn(), isPending: true } as never);
         renderPage();
-        const icon = screen.getByTitle("从 Trakt 同步").querySelector(".lucide-loader-circle");
+        const icon = screen.getByTitle("从 Jellyfin 同步").querySelector(".lucide-loader-circle");
         expect(icon).not.toBeNull();
     });
 

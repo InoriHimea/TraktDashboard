@@ -20,6 +20,7 @@ export default defineConfig(({ mode }) => {
             proxy: {
                 "/api": { target: apiBase, changeOrigin: true },
                 "/auth": { target: apiBase, changeOrigin: true },
+                "/rss-extension": { target: apiBase, changeOrigin: true },
             },
         },
         build: {

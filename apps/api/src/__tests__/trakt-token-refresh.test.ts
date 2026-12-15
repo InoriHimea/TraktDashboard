@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const TEST_USER_ID = 42;
 
@@ -66,9 +66,21 @@ class UpdateBuilder {
 }
 
 function makeDb(selectResults: unknown[][], updateResults: unknown[][] = [[{}]]) {
+    const claimed = new Set<string>();
     return {
         select: vi.fn(() => new SelectBuilder(selectResults.shift() ?? [])),
         update: vi.fn(() => new UpdateBuilder(updateResults.shift() ?? [])),
+        insert: vi.fn(() => ({
+            values: ({ tokenFingerprint }: { tokenFingerprint: string }) => ({
+                onConflictDoNothing: () => ({
+                    returning: async () => {
+                        if (claimed.has(tokenFingerprint)) return [];
+                        claimed.add(tokenFingerprint);
+                        return [{ attemptedAt: new Date() }];
+                    },
+                }),
+            }),
+        })),
     };
 }
 
@@ -86,6 +98,16 @@ function jsonResponse(status: number, body: unknown, headers?: Record<string, st
     return new Response(JSON.stringify(body), { status, headers });
 }
 
+function refreshResponse() {
+    return jsonResponse(200, {
+        access_token: "access-new",
+        refresh_token: "refresh-new",
+        token_type: "Bearer",
+        created_at: Math.floor(Date.now() / 1000),
+        expires_in: 3600,
+    });
+}
+
 async function loadClient() {
     vi.resetModules();
     const mod = await import("../services/trakt.js");
@@ -93,14 +115,21 @@ async function loadClient() {
 }
 
 beforeEach(() => {
-    process.env.TRAKT_CLIENT_ID = "client-id";
-    process.env.TRAKT_CLIENT_SECRET = "client-secret";
-    process.env.TRAKT_REDIRECT_URI = "http://localhost/callback";
+    vi.stubEnv("TRAKT_CLIENT_ID", "client-id");
+    vi.stubEnv("TRAKT_CLIENT_SECRET", "client-secret");
+    vi.stubEnv("TRAKT_REDIRECT_URI", "http://localhost/callback");
+    vi.stubEnv("TRAKT_AUTH_MODE", "pkce");
     redisMock.redis = {
         set: vi.fn(),
         eval: vi.fn(),
     };
     vi.restoreAllMocks();
+});
+
+afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
 });
 
 describe("Trakt token refresh", () => {
@@ -112,13 +141,7 @@ describe("Trakt token refresh", () => {
             "fetch",
             vi
                 .fn()
-                .mockResolvedValueOnce(
-                    jsonResponse(200, {
-                        access_token: "access-new",
-                        refresh_token: "refresh-new",
-                        expires_in: 3600,
-                    }),
-                )
+                .mockResolvedValueOnce(refreshResponse())
                 .mockResolvedValueOnce(jsonResponse(200, [])),
         );
 
@@ -139,6 +162,19 @@ describe("Trakt token refresh", () => {
             expect.any(String),
         );
         expect(dbMock.db.update).toHaveBeenCalledTimes(1);
+        const [refreshUrl, refreshInit] = vi.mocked(fetch).mock.calls[0];
+        expect(refreshUrl).toBe("https://auth.trakt.tv/oauth/token");
+        expect(refreshInit).toMatchObject({
+            method: "POST",
+            redirect: "error",
+            headers: { "trakt-api-key": "client-id", "trakt-api-version": "2" },
+        });
+        expect(JSON.parse(String(refreshInit?.body))).toEqual({
+            client_id: "client-id",
+            redirect_uri: "http://localhost/callback",
+            refresh_token: "refresh-old",
+            grant_type: "refresh_token",
+        });
         expect(fetch).toHaveBeenLastCalledWith(
             expect.stringContaining("/sync/watched/movies"),
             expect.objectContaining({
@@ -177,7 +213,7 @@ describe("Trakt token refresh", () => {
         vi.useRealTimers();
     });
 
-    it("surfaces refresh failures as TraktApiError with status and body", async () => {
+    it("surfaces refresh status without the remote body", async () => {
         dbMock.db = makeDb([[makeUser()], [makeUser()]]);
         redisMock.redis.set.mockResolvedValue("OK");
         vi.stubGlobal(
@@ -189,9 +225,47 @@ describe("Trakt token refresh", () => {
         await expect(client.getWatchedMovies(TEST_USER_ID)).rejects.toMatchObject({
             name: "TraktApiError",
             status: 503,
-            body: "server down",
+            body: "Trakt refresh rejected",
         });
         expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not dispatch the same refresh token after a lost response, even in a new client", async () => {
+        dbMock.db = makeDb([[makeUser()], [makeUser()], [makeUser()], [makeUser()]]);
+        redisMock.redis.set.mockResolvedValue("OK");
+        const fetchMock = vi.fn().mockRejectedValue(new Error("synthetic response lost"));
+        vi.stubGlobal("fetch", fetchMock);
+
+        const first = await loadClient();
+        await expect(first.getWatchedMovies(TEST_USER_ID)).rejects.toThrow("result unconfirmed");
+        const second = await loadClient();
+        await expect(second.getWatchedMovies(TEST_USER_ID)).rejects.toThrow(
+            "requires reconciliation",
+        );
+
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock).toHaveBeenCalledWith(
+            "https://auth.trakt.tv/oauth/token",
+            expect.objectContaining({ method: "POST" }),
+        );
+        expect(redisMock.redis.eval).toHaveBeenCalledTimes(2);
+        expect(dbMock.db.update).not.toHaveBeenCalled();
+    });
+
+    it("does not dispatch when the durable claim cannot be confirmed", async () => {
+        dbMock.db = makeDb([[makeUser()], [makeUser()]]);
+        dbMock.db.insert.mockImplementationOnce(() => {
+            throw new Error("unconfirmed insert");
+        });
+        redisMock.redis.set.mockResolvedValue("OK");
+        const fetchMock = vi.fn();
+        vi.stubGlobal("fetch", fetchMock);
+
+        const client = await loadClient();
+        await expect(client.getWatchedMovies(TEST_USER_ID)).rejects.toThrow(
+            "dispatch record unconfirmed",
+        );
+        expect(fetchMock).not.toHaveBeenCalled();
     });
 
     it("re-reads after a lost DB update race and uses the fresher token", async () => {
@@ -214,13 +288,7 @@ describe("Trakt token refresh", () => {
             "fetch",
             vi
                 .fn()
-                .mockResolvedValueOnce(
-                    jsonResponse(200, {
-                        access_token: "access-new",
-                        refresh_token: "refresh-new",
-                        expires_in: 3600,
-                    }),
-                )
+                .mockResolvedValueOnce(refreshResponse())
                 .mockResolvedValueOnce(jsonResponse(200, [])),
         );
 

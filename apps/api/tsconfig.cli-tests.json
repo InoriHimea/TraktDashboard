@@ -1,0 +1,10 @@
+{
+    "extends": "../../tsconfig.json",
+    "compilerOptions": {
+        "rootDir": "../..",
+        "noEmit": true,
+        "lib": ["ES2022"],
+        "types": ["node", "bun"]
+    },
+    "include": ["cli-tests/rss-lifecycle-mapping-audit.test.ts", "integration-tests/**/*.ts"]
+}

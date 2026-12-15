@@ -48,6 +48,7 @@ function movieProgressArbitrary() {
 }
 
 describe("MovieCard", () => {
+    // 200 jsdom renders take 2-7 s under coverage instrumentation, depending on load.
     it("renders required fields and links for any movie progress", () => {
         fc.assert(
             fc.property(movieProgressArbitrary(), (movie) => {
@@ -84,5 +85,5 @@ describe("MovieCard", () => {
             // that first exposed the heading-vs-parent-div collision above.
             { seed: 1085168968, numRuns: 200 },
         );
-    });
+    }, 30_000);
 });

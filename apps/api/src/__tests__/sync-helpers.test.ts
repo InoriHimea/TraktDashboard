@@ -74,7 +74,9 @@ function createMockDb(opts: { selects?: RowsResult[]; updates?: RowsResult[] } =
     };
     const insertedValues: unknown[] = [];
     return {
-        select: vi.fn(() => new ChainBuilder(state.selects.shift() ?? [])),
+        select: vi.fn(
+            (_fields?: Record<string, unknown>) => new ChainBuilder(state.selects.shift() ?? []),
+        ),
         selectDistinct: vi.fn(() => new ChainBuilder(state.selects.shift() ?? [])),
         insert: vi.fn(() => new ChainBuilder([], (v) => insertedValues.push(v))),
         update: vi.fn(() => new ChainBuilder(state.updates.shift() ?? [])),
@@ -267,6 +269,29 @@ describe("recalcMovieProgress", () => {
             lastWatchedAt: lastWatched,
         });
     });
+
+    it.each(["2026-06-01 12:00:00+00", "2026-06-01 20:00:00+08"])(
+        "decodes the driver's aggregate timestamp before upserting (%s)",
+        async (rawTimestamp) => {
+            const db = createMockDb();
+            db.select.mockImplementationOnce((fields) => {
+                const aggregate = fields?.lastWatched as {
+                    decoder: { mapFromDriverValue(value: string): unknown };
+                };
+                return new ChainBuilder([
+                    { count: "1", lastWatched: aggregate.decoder.mapFromDriverValue(rawTimestamp) },
+                ]);
+            });
+            dbMockState.db = db;
+
+            await recalcMovieProgress(USER_ID, MOVIE_ID);
+
+            expect(db.__insertedValues[0]).toMatchObject({
+                watchCount: 1,
+                lastWatchedAt: new Date("2026-06-01T12:00:00.000Z"),
+            });
+        },
+    );
 
     it("coerces a string count (as Postgres may return for count(*)) to a number", async () => {
         const db = createMockDb({ selects: [[{ count: "0", lastWatched: null }]] });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "../queryKeys";
 
 // Every factory in the central key registry — list keys must extend their
@@ -95,6 +96,21 @@ describe("queryKeys factories", () => {
         expect(queryKeys.collection.showEpisodes(5)[0]).toBe(queryKeys.collection.all[0]);
     });
 
+    it("invalidates a fresh infinite history cache through the history family", async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { staleTime: 60_000 } } });
+        const key = queryKeys.history.infinite("all", undefined, undefined);
+        client.setQueryData(key, { pages: [{ entries: [], total: 0 }], pageParams: [0] });
+        try {
+            await client.invalidateQueries({
+                queryKey: queryKeys.history.all,
+                refetchType: "none",
+            });
+            expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+        } finally {
+            client.clear();
+        }
+    });
+
     it("builds history list and infinite keys", () => {
         expect(queryKeys.history.list("all", "2026-01-01", "2026-12-31", 50, 0)).toEqual([
             "history",
@@ -107,13 +123,17 @@ describe("queryKeys factories", () => {
         expect(queryKeys.history.list("all", undefined, undefined, 50, 0)[0]).toBe(
             queryKeys.history.all[0],
         );
-        // Infinite scroll intentionally lives under its own prefix (different data shape).
+        // The sub-key distinguishes the data shape while retaining family invalidation.
         expect(queryKeys.history.infinite("movie", undefined, undefined)).toEqual([
-            "history-infinite",
+            "history",
+            "infinite",
             "movie",
             undefined,
             undefined,
         ]);
+        expect(queryKeys.history.infinite("movie", undefined, undefined)[0]).toBe(
+            queryKeys.history.all[0],
+        );
     });
 
     it("builds historyDuplicates keys under their own family prefix (not history.*)", () => {
