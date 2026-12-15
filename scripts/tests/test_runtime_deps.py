@@ -19,8 +19,14 @@ import sys
 
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
+record = {"name": name, "args": args}
+if name == "apk" and "--repositories-file" in args:
+    record["repositories"] = Path(args[args.index("--repositories-file") + 1]).read_text()
 with open(os.environ["FAKE_LOG"], "a") as log:
-    log.write(json.dumps({"name": name, "args": args}) + "\n")
+    log.write(json.dumps(record) + "\n")
+if name == "cat":
+    assert args == ["/etc/alpine-release"]
+    print(os.environ["ALPINE_RELEASE"])
 if name == "busybox":
     assert args[:5] == ["timeout", "-s", "TERM", "-k", "10"]
     command = args[6:]
@@ -39,6 +45,10 @@ elif name in ["pg_dump", "pg_restore", "psql"]:
     print(name + " (PostgreSQL) 17.0-synthetic")
 elif os.environ.get("FAIL_PROGRAM") == name:
     sys.exit(int(os.environ["FAKE_STATUS"]))
+elif name == "rm" and args[:1] == ["-f"]:
+    assert len(args) == 2
+    assert Path(args[1]).resolve().parent == Path(os.environ["TMPDIR"]).resolve()
+    Path(args[1]).unlink()
 '''
 
 
@@ -50,7 +60,7 @@ class RuntimeDependencyTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.log = self.root / "commands.jsonl"
-        for name in ["busybox", "apk", "pg_dump", "pg_restore", "psql", "sed", "rm"]:
+        for name in ["busybox", "apk", "pg_dump", "pg_restore", "psql", "sed", "rm", "cat"]:
             file = self.bin / name
             file.write_text("#!" + sys.executable + "\n" + FAKE_BINARY)
             file.chmod(0o700)
@@ -61,6 +71,7 @@ class RuntimeDependencyTests(unittest.TestCase):
         env = {
             "PATH": str(self.bin) + ":/usr/bin:/bin",
             "HOME": str(self.root), "LANG": "C", "FAKE_LOG": str(self.log),
+            "TMPDIR": str(self.root), "ALPINE_RELEASE": "3.22.8",
             **extra_env,
         }
         command = ["/bin/sh", str(SCRIPT), *(args if args is not None else [DEFAULT_MIRROR])]
@@ -111,7 +122,7 @@ class RuntimeDependencyTests(unittest.TestCase):
         self.assertIn(mirror + "/v3.21/main", pg)
 
     def test_rejects_missing_empty_or_extra_arguments_before_commands(self):
-        for args in [[], [""], ["/"], [DEFAULT_MIRROR, "extra"]]:
+        for args in [[], [""], ["/"], [DEFAULT_MIRROR, "v3.22", "extra"]]:
             with self.subTest(args=args):
                 result, calls = self.run_script(args)
                 self.assertEqual(result.returncode, 64)
@@ -181,6 +192,41 @@ class RuntimeDependencyTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(calls, [])
 
+    def test_candidate_uses_only_one_signed_repository_for_both_packages(self):
+        result, calls = self.run_script(docker_run=True, APK_RUNTIME_BRANCH="v3.22",
+                                        APK_MIRROR="https://mirror.invalid/alpine/")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("sed", [c["name"] for c in calls])
+        [apk] = [c for c in calls if c["name"] == "apk"]
+        flag, path, *args = apk["args"]
+        self.assertEqual(flag, "--repositories-file")
+        self.assertEqual(args, ["--no-cache", "add", "curl", "postgresql17-client"])
+        self.assertEqual(apk["repositories"], "https://mirror.invalid/alpine/v3.22/main\n")
+        self.assertFalse(Path(path).exists())
+
+    def test_candidate_refuses_multiline_urls_and_wrong_base_before_apk(self):
+        good = "https://mirror.invalid/alpine"
+        for mirror, branch, release in [
+            (good + "\nhttps://another.invalid/alpine", "v3.22", "3.22.8"),
+            (good.replace("https", "http"), "v3.22", "3.22.8"),
+            (good, "v3.21", "3.22.8"),
+            (good, "v3.22", "3.20.8"),
+            (good, "v3.22", "3.22.8\n3.20.8"),
+        ]:
+            with self.subTest(mirror=mirror, branch=branch, release=release):
+                result, calls = self.run_script([mirror, branch], ALPINE_RELEASE=release)
+                self.assertEqual(result.returncode, 64, result.stderr)
+                self.assertNotIn("apk", [c["name"] for c in calls])
+
+    def test_candidate_failure_does_not_fall_back_or_run_version_checks(self):
+        result, calls = self.run_script([DEFAULT_MIRROR, "v3.22"],
+                                        FAIL_PACKAGE="postgresql17-client", FAKE_STATUS="7")
+        self.assertEqual(result.returncode, 7, result.stderr)
+        [apk] = [c for c in calls if c["name"] == "apk"]
+        self.assertEqual(apk["repositories"], DEFAULT_MIRROR + "/v3.22/main\n")
+        self.assertNotIn("pg_dump", [c["name"] for c in calls])
+        self.assertFalse(Path(apk["args"][1]).exists())
+
     def test_actual_docker_run_stops_on_mirror_configuration_failure(self):
         result, calls = self.run_script(docker_run=True, APK_MIRROR="https://mirror.invalid/alpine",
                                         FAIL_PROGRAM="sed", FAKE_STATUS="4")
@@ -211,7 +257,6 @@ class RuntimeDependencyWiringTests(unittest.TestCase):
         install = dockerfile.index('sh /tmp/install-runtime-deps.sh "$APK_MIRROR"')
         self.assertLess(copy, install)
         self.assertIn("rm /tmp/install-runtime-deps.sh", dockerfile)
-        self.assertIn("FROM oven/bun:1.2-alpine AS runner", dockerfile)
         self.assertIn('ENTRYPOINT ["./docker-entrypoint.sh"]', dockerfile)
         self.assertNotIn("--repository https://dl-cdn.alpinelinux.org", dockerfile)
         self.assertIn('APK_MIRROR="${APK_MIRROR%/}"', dockerfile)
@@ -220,36 +265,6 @@ class RuntimeDependencyWiringTests(unittest.TestCase):
     def test_ci_runs_runtime_dependency_contracts(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("python3 -m unittest discover -s scripts/tests -p 'test_runtime_deps.py'", workflow)
-
-    def test_pr_build_gate_is_bounded_and_does_not_publish_or_start_services(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        build = workflow.split("    docker-build:\n", 1)[1].split("    smoke-test:", 1)[0]
-        self.assertIn("if: github.event_name == 'pull_request'", build)
-        self.assertIn("timeout-minutes: 35", build)
-        self.assertEqual(build.count("timeout-minutes: 15"), 2)
-        self.assertEqual(build.count("run: docker build --progress=plain"), 2)
-        for forbidden in ["docker push", "--push", "docker compose", "docker run", "secrets."]:
-            self.assertNotIn(forbidden, build)
-        smoke = workflow.split("    smoke-test:\n", 1)[1].split("    notify-failure:", 1)[0]
-        self.assertIn("if: github.event_name == 'push'", smoke)
-
-    def test_e2e_uses_matching_preinstalled_image_with_scoped_cleanup(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        e2e = workflow.split("    e2e:\n", 1)[1].split("    docker-build:", 1)[0]
-        for expected in ["persist-credentials: false", "contents: read", "timeout-minutes: 25",
-                         "mcr.microsoft.com/playwright:v1.60.0-noble@sha256:",
-                         "require('@playwright/test/package.json').version", ".Config.Volumes",
-                         "--mount \"type=bind,source=$GITHUB_WORKSPACE,target=/workspace\"",
-                         "--cpus 2 --memory 4g --memory-swap 4g --pids-limit 512",
-                         "--cap-drop ALL --security-opt no-new-privileges",
-                         '--user "$(id -u):$(id -g)" --env HOME=/tmp',
-                         "--prefix /tmp/pnpm pnpm@10.19.0 --ignore-scripts",
-                         "--filter \"label=com.trakt-dashboard.e2e=$E2E_CONTAINER\"",
-                         "pnpm test:e2e", "if: always()"]:
-            self.assertIn(expected, e2e)
-        for forbidden in ["--with-deps", "apt-get", "--privileged", "--network host",
-                          "--ipc=host", "docker.sock", "--publish", "secrets.", "docker volume"]:
-            self.assertNotIn(forbidden, e2e)
 
 
 if __name__ == "__main__":

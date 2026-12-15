@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { queryKeys } from "../../lib/queryKeys";
@@ -134,11 +134,11 @@ const queryCases: QueryCase[] = [
     },
     {
         name: "useShowsProgress",
-        useHook: () => hooks.useShowsProgress("watching", "", 50, 0),
+        useHook: () => hooks.useShowsProgress("watching", "", 50),
         apiMock: () => api.shows.progress as ReturnType<typeof vi.fn>,
         expectedArgs: ["watching", "", 50, 0],
-        resolved: { data: [{ show: { id: 1 } }] },
-        expectedData: [{ show: { id: 1 } }],
+        resolved: { data: [{ show: { id: 1 } }], total: 1 },
+        expectedData: { pages: [{ data: [{ show: { id: 1 } }], total: 1 }], pageParams: [0] },
     },
     {
         name: "useShowDetail",
@@ -206,11 +206,11 @@ const queryCases: QueryCase[] = [
     },
     {
         name: "useMoviesProgress",
-        useHook: () => hooks.useMoviesProgress("watched", "", 50, 0),
+        useHook: () => hooks.useMoviesProgress("watched", "", 50),
         apiMock: () => api.movies.progress as ReturnType<typeof vi.fn>,
         expectedArgs: ["watched", "", 50, 0],
-        resolved: { data: [{ id: 9 }] },
-        expectedData: [{ id: 9 }],
+        resolved: { data: [{ id: 9 }], total: 1 },
+        expectedData: { pages: [{ data: [{ id: 9 }], total: 1 }], pageParams: [0] },
     },
     {
         name: "useMovieDetail",
@@ -876,5 +876,116 @@ describe("useMarkEpisodeWatched", () => {
         const keys = invalidatedKeys(invalidateSpy);
         expect(keys).toContainEqual(queryKeys.upNext);
         expect(keys).toContainEqual(queryKeys.showsProgress.all);
+    });
+});
+
+// 本次 followup 新增：真实推进 infinite query，不借其它主题的用例或缓存。
+const followupProgressCases = [
+    {
+        name: "shows",
+        useHook: hooks.useShowsProgress,
+        apiMock: api.shows.progress,
+        filter: "watching",
+        item: (id: number) => ({ show: { id } }),
+    },
+    {
+        name: "movies",
+        useHook: hooks.useMoviesProgress,
+        apiMock: api.movies.progress,
+        filter: "watched",
+        item: (id: number) => ({ movie: { id } }),
+    },
+];
+
+describe("followup pagination", () => {
+    it.each(followupProgressCases)("$name 真实加载第二页并在 total 耗尽后终止", async (tc) => {
+        const mock = tc.apiMock as ReturnType<typeof vi.fn>;
+        mock.mockImplementation(
+            async (_filter: string, _search: string, limit: number, offset: number) => ({
+                data: (offset === 0 ? [1, 2] : [3]).map((id) => tc.item(id)),
+                total: 3,
+                limit,
+                offset,
+            }),
+        );
+        const { wrapper } = makeWrapper();
+        const { result } = renderHook(() => tc.useHook(tc.filter, "", 2), { wrapper });
+        await waitFor(() => expect(result.current.isSuccess).toBe(true));
+        expect(result.current.hasNextPage).toBe(true);
+        await act(async () => {
+            await result.current.fetchNextPage();
+        });
+        await waitFor(() => expect(result.current.data?.pages).toHaveLength(2));
+        expect(mock.mock.calls).toEqual([
+            [tc.filter, "", 2, 0],
+            [tc.filter, "", 2, 2],
+        ]);
+        expect(result.current.data?.pages.map((page) => page.data)).toEqual([
+            [tc.item(1), tc.item(2)],
+            [tc.item(3)],
+        ]);
+        expect(result.current.data?.pageParams).toEqual([0, 2]);
+        expect(result.current.hasNextPage).toBe(false);
+        await act(async () => {
+            await result.current.fetchNextPage();
+        });
+        expect(mock).toHaveBeenCalledTimes(2);
+        expect(result.current.data?.pages).toHaveLength(2);
+    });
+
+    it.each(followupProgressCases)("$name 改变过滤或搜索后从 offset=0 开始", async (tc) => {
+        const mock = tc.apiMock as ReturnType<typeof vi.fn>;
+        mock.mockImplementation(
+            async (_filter: string, _search: string, limit: number, offset: number) => ({
+                data: (offset === 0 ? [1, 2] : [3]).map((id) => tc.item(id)),
+                total: 3,
+                limit,
+                offset,
+            }),
+        );
+        const { wrapper } = makeWrapper();
+        const { result, rerender } = renderHook(
+            ({ filter, search }) => {
+                const query = tc.useHook(filter, search, 2);
+                // 与页面一样在 render 中读取 data，注册 React Query 的 tracked-property 通知。
+                void query.data;
+                return query;
+            },
+            { wrapper, initialProps: { filter: tc.filter, search: "" } },
+        );
+        await waitFor(() => expect(result.current.isSuccess).toBe(true));
+        await act(async () => {
+            await result.current.fetchNextPage();
+        });
+        await waitFor(() => expect(result.current.data?.pages).toHaveLength(2));
+        rerender({ filter: "all", search: "" });
+        await waitFor(() => expect(mock).toHaveBeenLastCalledWith("all", "", 2, 0));
+        await waitFor(() => expect(result.current.data?.pages).toHaveLength(1));
+        expect(result.current.data?.pageParams).toEqual([0]);
+        rerender({ filter: "all", search: "新词" });
+        await waitFor(() => expect(mock).toHaveBeenLastCalledWith("all", "新词", 2, 0));
+        await waitFor(() => expect(result.current.data?.pages).toHaveLength(1));
+        expect(result.current.data?.pageParams).toEqual([0]);
+    });
+
+    it.each(followupProgressCases)("$name 相同过滤搜索但不同 limit 的缓存相互隔离", async (tc) => {
+        const mock = tc.apiMock as ReturnType<typeof vi.fn>;
+        mock.mockImplementation(
+            async (_filter: string, _search: string, limit: number, offset: number) => ({
+                data: Array.from({ length: limit }, (_, i) => tc.item(i + 1)),
+                total: 3,
+                limit,
+                offset,
+            }),
+        );
+        const { wrapper } = makeWrapper();
+        const first = renderHook(() => tc.useHook(tc.filter, "same", 1), { wrapper });
+        await waitFor(() => expect(first.result.current.isSuccess).toBe(true));
+        const second = renderHook(() => tc.useHook(tc.filter, "same", 2), { wrapper });
+        await waitFor(() => expect(second.result.current.data?.pages[0]?.limit).toBe(2));
+        expect(mock).toHaveBeenCalledWith(tc.filter, "same", 1, 0);
+        expect(mock).toHaveBeenCalledWith(tc.filter, "same", 2, 0);
+        expect(first.result.current.data?.pages[0]?.data).toHaveLength(1);
+        expect(second.result.current.data?.pages[0]?.data).toHaveLength(2);
     });
 });

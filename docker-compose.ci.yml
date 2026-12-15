@@ -1,0 +1,33 @@
+# CI only: fresh synthetic databases, no published ports or operator credentials.
+# Requires Compose !reset support; config validation must succeed before starting anything.
+# Use together with docker-compose.yml and --env-file /dev/null.
+services:
+    postgres:
+        container_name: ${COMPOSE_PROJECT_NAME:?Set a unique CI project name}-postgres
+        restart: "no"
+        ports: !reset []
+    redis:
+        container_name: ${COMPOSE_PROJECT_NAME:?Set a unique CI project name}-redis
+        restart: "no"
+        ports: !reset []
+    api:
+        container_name: ${COMPOSE_PROJECT_NAME:?Set a unique CI project name}-api
+        restart: "no"
+        ports: !reset []
+        environment:
+            RSS_MANUAL_PAUSE_ENABLED: "false"
+            RSS_LIFECYCLE_DRY_RUN_ENABLED: "false"
+            RSS_NAS_ALLOWED_ORIGINS: ""
+            RSS_FEED_ALLOWED_ORIGINS: ""
+            SYNC_SCHEDULER_ENABLED: "false"
+            JELLYFIN_COLLECTION_SCHEDULER_ENABLED: "false"
+            HTTP_PROXY: ""
+            HTTPS_PROXY: ""
+    web:
+        container_name: ${COMPOSE_PROJECT_NAME:?Set a unique CI project name}-web
+        restart: "no"
+        ports: !reset []
+
+networks:
+    default:
+        internal: true

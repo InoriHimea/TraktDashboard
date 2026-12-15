@@ -1,6 +1,7 @@
 import { Check, Loader2, Server, X } from "lucide-react";
 import type {
     JellyfinLibrary,
+    JellyfinDeleteUser,
     JellyfinDeleteQueueEntry,
     JellyfinDeleteExclusion,
     JellyfinDeleteHistoryEntry,
@@ -14,6 +15,18 @@ interface JellyfinTabProps {
     setJellyfinUrl: (value: string) => void;
     jellyfinApiKey: string;
     setJellyfinApiKey: (value: string) => void;
+    connectionSaving: boolean;
+    deletionBindingAvailable: boolean;
+    deletionConnectionDirty: boolean;
+    jellyfinAutoDeleteUserId: string;
+    setJellyfinAutoDeleteUserId: (value: string) => void;
+    jellyfinDeleteUsers: JellyfinDeleteUser[];
+    jellyfinDeleteUsersLoading: boolean;
+    jellyfinDeleteUsersLoaded: boolean;
+    jellyfinDeleteUsersError: string | null;
+    loadJellyfinDeleteUsers: () => void;
+    canEnableDeletion: boolean;
+    deletionBindingReady: boolean;
     jellyfinLibraries: JellyfinLibrary[];
     jellyfinLibrariesLoading: boolean;
     loadJellyfinLibraries: () => void;
@@ -44,6 +57,18 @@ export function JellyfinTab({
     setJellyfinUrl,
     jellyfinApiKey,
     setJellyfinApiKey,
+    connectionSaving,
+    deletionBindingAvailable,
+    deletionConnectionDirty,
+    jellyfinAutoDeleteUserId,
+    setJellyfinAutoDeleteUserId,
+    jellyfinDeleteUsers,
+    jellyfinDeleteUsersLoading,
+    jellyfinDeleteUsersLoaded,
+    jellyfinDeleteUsersError,
+    loadJellyfinDeleteUsers,
+    canEnableDeletion,
+    deletionBindingReady,
     jellyfinLibraries,
     jellyfinLibrariesLoading,
     loadJellyfinLibraries,
@@ -68,6 +93,19 @@ export function JellyfinTab({
     onDeleteNowConfirm,
     onDeleteNowCancel,
 }: JellyfinTabProps) {
+    const loadUsersDisabled =
+        connectionSaving ||
+        jellyfinDeleteUsersLoading ||
+        !deletionBindingAvailable ||
+        deletionConnectionDirty ||
+        !jellyfinUrl.trim() ||
+        !jellyfinApiKey.trim();
+    const selectUserDisabled =
+        connectionSaving ||
+        !deletionBindingAvailable ||
+        deletionConnectionDirty ||
+        jellyfinDeleteUsersLoading;
+    const deleteNowDisabled = isQueueActionPending || !deletionBindingReady;
     return (
         <div>
             <div
@@ -113,6 +151,7 @@ export function JellyfinTab({
                         id="settings-jellyfin-url"
                         type="url"
                         value={jellyfinUrl}
+                        disabled={connectionSaving}
                         onChange={(e) => setJellyfinUrl(e.target.value)}
                         placeholder={t("settings.jellyfinUrlPlaceholder")}
                         style={inputStyle}
@@ -127,6 +166,7 @@ export function JellyfinTab({
                         id="settings-jellyfin-key"
                         type="password"
                         value={jellyfinApiKey}
+                        disabled={connectionSaving}
                         onChange={(e) => setJellyfinApiKey(e.target.value)}
                         placeholder={t("settings.jellyfinApiKeyPlaceholder")}
                         style={inputStyle}
@@ -225,6 +265,116 @@ export function JellyfinTab({
                     )}
                 </div>
 
+                <div>
+                    <label htmlFor="settings-jellyfin-delete-user" style={labelStyle}>
+                        {t("settings.jellyfinDeleteUser")}
+                    </label>
+                    <div
+                        style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}
+                    >
+                        <select
+                            id="settings-jellyfin-delete-user"
+                            value={jellyfinAutoDeleteUserId}
+                            onChange={(event) => setJellyfinAutoDeleteUserId(event.target.value)}
+                            disabled={selectUserDisabled}
+                            aria-describedby="settings-jellyfin-delete-user-hint settings-jellyfin-delete-user-state"
+                            style={{
+                                ...inputStyle,
+                                minHeight: 44,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                                flex: "1 1 220px",
+                                opacity: selectUserDisabled ? 0.55 : 1,
+                                cursor: selectUserDisabled ? "not-allowed" : "pointer",
+                            }}
+                        >
+                            <option value="">{t("settings.jellyfinDeleteUserNone")}</option>
+                            {jellyfinAutoDeleteUserId &&
+                                !jellyfinDeleteUsers.some(
+                                    (user) => user.id === jellyfinAutoDeleteUserId,
+                                ) && (
+                                    <option value={jellyfinAutoDeleteUserId}>
+                                        {t("settings.jellyfinDeleteUserUnverified")} ·{" "}
+                                        {jellyfinAutoDeleteUserId}
+                                    </option>
+                                )}
+                            {jellyfinDeleteUsers.map((user) => (
+                                <option key={user.id} value={user.id} disabled={user.disabled}>
+                                    {user.name} · {user.id}
+                                    {user.disabled
+                                        ? ` (${t("settings.jellyfinDeleteUserDisabled")})`
+                                        : ""}
+                                </option>
+                            ))}
+                        </select>
+                        <button
+                            type="button"
+                            onClick={loadJellyfinDeleteUsers}
+                            disabled={loadUsersDisabled}
+                            style={{
+                                minHeight: 44,
+                                padding: "8px 12px",
+                                borderRadius: "var(--radius-sm)",
+                                border: "1px solid var(--color-border)",
+                                background: "var(--color-surface-3)",
+                                color: "var(--color-text)",
+                                opacity: loadUsersDisabled ? 0.55 : 1,
+                                cursor: loadUsersDisabled ? "not-allowed" : "pointer",
+                            }}
+                        >
+                            {jellyfinDeleteUsersLoading
+                                ? t("common.loading")
+                                : t("settings.jellyfinLoadDeleteUsers")}
+                        </button>
+                    </div>
+                    <p
+                        id="settings-jellyfin-delete-user-hint"
+                        style={{
+                            color: "var(--color-text-muted)",
+                            fontSize: 13,
+                            lineHeight: 1.5,
+                            marginTop: 8,
+                        }}
+                    >
+                        {t("settings.jellyfinDeleteUserHint")}
+                    </p>
+                    <p
+                        id="settings-jellyfin-delete-user-state"
+                        role="status"
+                        style={{
+                            color: "var(--color-text-secondary)",
+                            fontSize: 13,
+                            lineHeight: 1.5,
+                            marginTop: 6,
+                        }}
+                    >
+                        {!deletionBindingAvailable
+                            ? t("settings.jellyfinDeleteBindingUnavailable")
+                            : deletionConnectionDirty
+                              ? t("settings.jellyfinDeleteSaveConnection")
+                              : !jellyfinAutoDeleteUserId
+                                ? t("settings.jellyfinDeleteUserRequired")
+                                : jellyfinDeleteUsers.some(
+                                        (user) =>
+                                            user.id === jellyfinAutoDeleteUserId && user.disabled,
+                                    )
+                                  ? t("settings.jellyfinDeleteUserDisabled")
+                                  : jellyfinDeleteUsersLoaded &&
+                                      !jellyfinDeleteUsers.some(
+                                          (user) => user.id === jellyfinAutoDeleteUserId,
+                                      )
+                                    ? t("settings.jellyfinDeleteUserMissing")
+                                    : !deletionBindingReady
+                                      ? t("settings.jellyfinDeleteSaveBinding")
+                                      : t("settings.jellyfinDeleteBindingSaved")}
+                    </p>
+                    {jellyfinDeleteUsersError && (
+                        <p role="alert" style={{ color: "var(--color-text)", fontSize: 13 }}>
+                            {jellyfinDeleteUsersError}
+                        </p>
+                    )}
+                </div>
+
                 {/* 自动删除总开关 */}
                 <div>
                     <label
@@ -240,6 +390,12 @@ export function JellyfinTab({
                         <input
                             type="checkbox"
                             checked={jellyfinAutoDeleteEnabled}
+                            disabled={
+                                connectionSaving ||
+                                (!jellyfinAutoDeleteEnabled &&
+                                    (jellyfinDeleteUsersLoading || !canEnableDeletion))
+                            }
+                            aria-describedby="settings-jellyfin-delete-user-state"
                             onChange={(e) => setJellyfinAutoDeleteEnabled(e.target.checked)}
                             style={{
                                 accentColor: "var(--color-accent)",
@@ -402,7 +558,12 @@ export function JellyfinTab({
                                         </button>
                                         <button
                                             type="button"
-                                            disabled={isQueueActionPending}
+                                            disabled={deleteNowDisabled}
+                                            aria-describedby={
+                                                !deletionBindingReady
+                                                    ? "settings-jellyfin-delete-user-state"
+                                                    : undefined
+                                            }
                                             onClick={() =>
                                                 onOpenDeleteNow({
                                                     id: entry.id,
@@ -416,7 +577,8 @@ export function JellyfinTab({
                                                 border: "1px solid rgba(248,113,113,0.5)",
                                                 background: "rgba(248,113,113,0.16)",
                                                 color: "#f87171",
-                                                cursor: isQueueActionPending
+                                                opacity: deleteNowDisabled ? 0.55 : 1,
+                                                cursor: deleteNowDisabled
                                                     ? "not-allowed"
                                                     : "pointer",
                                                 flexShrink: 0,

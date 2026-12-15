@@ -1,21 +1,17 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ArrowLeft, Copy, Loader2 } from "lucide-react";
 import { useHistoryDuplicates, useRemoveHistoryDuplicates } from "../hooks";
 import { t } from "../lib/i18n";
 import { useToast } from "../lib/toast";
 import { ConfirmDialog } from "../components/ui/ConfirmDialog";
-import { Tag } from "../components/ui/Tag";
-import type { HistoryDuplicateGroup } from "@trakt-dashboard/types";
+import type { HistoryDuplicateEntry, HistoryDuplicateGroup } from "@trakt-dashboard/types";
 
 const DEFAULT_WINDOW_HOURS = 72;
 const MIN_WINDOW_HOURS = 1;
 const MAX_WINDOW_HOURS = 24 * 30;
 
-// A separate, smaller, fixed threshold from the (adjustable) clustering window —
-// this one only powers the "N groups with short gaps" stat used to spot the
-// not-yet-diagnosed root cause 2 pattern (minutes-apart duplicates), distinct from
-// root cause 1's ~daily cadence.
+// 固定阈值仅统计相近事件，供人工核对；不用于认定重复、推断根因或授权删除。
 const SHORT_INTERVAL_HOURS = 6;
 
 // Primary label uses the display-language title (falling back to the original
@@ -47,12 +43,33 @@ function groupTitles(group: HistoryDuplicateGroup): { primary: string; original:
     return { primary: group.movieTitle ?? "", original: null };
 }
 
-// Whether this entry's watch could not possibly be a separate viewing from the
-// one before it: it started at or before the previous watch's own runtime had
-// elapsed, so the two intervals overlap and can't both be genuine.
-function overlapsPrevious(entry: { gapFromPreviousHours: number | null }, runtime: number | null) {
-    if (entry.gapFromPreviousHours === null || runtime === null) return false;
-    return entry.gapFromPreviousHours * 60 <= runtime;
+function validGapFromPrevious(
+    entry: HistoryDuplicateEntry,
+    previous: HistoryDuplicateEntry | undefined,
+): number | null {
+    const gap = entry.gapFromPreviousHours;
+    if (!previous || gap === null || !Number.isFinite(gap) || gap < 0) return null;
+    const previousTime = Date.parse(previous.watchedAt);
+    const currentTime = Date.parse(entry.watchedAt);
+    if (
+        !Number.isFinite(previousTime) ||
+        !Number.isFinite(currentTime) ||
+        currentTime < previousTime
+    ) {
+        return null;
+    }
+    return gap;
+}
+
+// 只读的名义时长估算提示，不代表真实播放区间相交或重复；接壤不计入。
+function isGapShorterThanRuntime(gap: number | null, runtime: number | null): boolean {
+    return (
+        gap !== null &&
+        runtime !== null &&
+        Number.isFinite(runtime) &&
+        runtime > 0 &&
+        gap * 60 < runtime
+    );
 }
 
 function formatGap(hours: number): string {
@@ -60,41 +77,34 @@ function formatGap(hours: number): string {
     return t("historyDuplicates.gapDays", { days: Math.round(hours / 24) });
 }
 
-function suggestedIdsIn(data: { groups: HistoryDuplicateGroup[] } | undefined): Set<number> {
-    const ids = new Set<number>();
-    if (!data) return ids;
-    for (const group of data.groups) {
-        for (const entry of group.entries) {
-            if (entry.suggested) ids.add(entry.id);
-        }
-    }
-    return ids;
-}
-
 export default function HistoryDuplicatesPage() {
     const [windowHours, setWindowHours] = useState(DEFAULT_WINDOW_HOURS);
     const { data, isLoading, isError } = useHistoryDuplicates(windowHours);
     const removeDuplicates = useRemoveHistoryDuplicates();
     const { toast } = useToast();
-    // Pre-checked with whatever's suggested on the very first render; re-seeded
-    // below whenever a *later* dataset lands (window change, post-delete refetch).
-    const [selected, setSelected] = useState<Set<number>>(() => suggestedIdsIn(data));
+    // 候选标记不是删除授权；只有用户显式勾选后才形成选择。
+    const [selected, setSelected] = useState<Set<number>>(() => new Set());
     const [confirming, setConfirming] = useState(false);
+    const activeConfirmation = useRef({ data, windowHours, selected, confirming });
+
+    // 退场子树可能保留旧 onConfirm 闭包；按最新已提交的确认状态、数据、窗口和选择授权。
+    // 在布局阶段更新，避免关闭动画期间仍能用上一轮回调提交旧 ID。
+    useLayoutEffect(() => {
+        activeConfirmation.current = { data, windowHours, selected, confirming };
+    }, [data, windowHours, selected, confirming]);
 
     const groups = useMemo(() => data?.groups ?? [], [data]);
 
-    // Re-seed the default selection (suggested entries pre-checked) whenever a
-    // fresh dataset lands, without clobbering the user's own toggles mid-session.
-    // Adjusting state during render (React's recommended pattern for "reset state
-    // when an input changes") rather than in an effect avoids an extra
-    // commit-then-rerender pass.
-    const [seededFor, setSeededFor] = useState(data);
-    if (data !== seededFor) {
-        setSeededFor(data);
-        setSelected(suggestedIdsIn(data));
+    // 在渲染提交前同步作废旧选择与确认，窗口切换时即使仍收到旧 data 也不能沿用。
+    // 同一窗口、同一 data 的普通重渲染保留用户已显式作出的选择。
+    const [selectionScope, setSelectionScope] = useState({ data, windowHours });
+    if (data !== selectionScope.data || windowHours !== selectionScope.windowHours) {
+        setSelectionScope({ data, windowHours });
+        setSelected(new Set());
+        setConfirming(false);
     }
 
-    const suggestedCount = useMemo(() => {
+    const candidateCount = useMemo(() => {
         let count = 0;
         for (const group of groups) for (const entry of group.entries) if (entry.suggested) count++;
         return count;
@@ -103,11 +113,10 @@ export default function HistoryDuplicatesPage() {
     const shortIntervalGroupCount = useMemo(() => {
         let count = 0;
         for (const group of groups) {
-            const hasShortGap = group.entries.some(
-                (entry) =>
-                    entry.gapFromPreviousHours !== null &&
-                    entry.gapFromPreviousHours < SHORT_INTERVAL_HOURS,
-            );
+            const hasShortGap = group.entries.some((entry, index) => {
+                const gap = validGapFromPrevious(entry, group.entries[index - 1]);
+                return gap !== null && gap < SHORT_INTERVAL_HOURS;
+            });
             if (hasShortGap) count++;
         }
         return count;
@@ -133,8 +142,25 @@ export default function HistoryDuplicatesPage() {
     }
 
     async function handleConfirmDelete() {
+        const authorization = activeConfirmation.current;
+        if (
+            !authorization.confirming ||
+            authorization.data !== data ||
+            authorization.windowHours !== windowHours ||
+            authorization.selected !== selected
+        ) {
+            return;
+        }
+        // 提交时再次限定为当前响应中的显式选择，避免旧 ID 或空选择进入删除请求。
+        const ids = groups.flatMap((group) =>
+            group.entries.filter((entry) => selected.has(entry.id)).map((entry) => entry.id),
+        );
+        if (ids.length === 0 || data?.windowHours !== windowHours) {
+            setConfirming(false);
+            return;
+        }
         try {
-            const res = await removeDuplicates.mutateAsync(Array.from(selected));
+            const res = await removeDuplicates.mutateAsync(ids);
             setConfirming(false);
             toast(t("historyDuplicates.deleteSuccess", { deleted: res.deleted }), "success");
         } catch (e) {
@@ -186,6 +212,11 @@ export default function HistoryDuplicatesPage() {
                     </label>
                 </div>
 
+                <div className="mb-6 space-y-1 text-xs leading-relaxed text-[var(--color-text-muted)]">
+                    <p>{t("historyDuplicates.candidateHint")}</p>
+                    <p>{t("historyDuplicates.reviewHint")}</p>
+                </div>
+
                 {isLoading && (
                     <div className="flex items-center justify-center py-16">
                         <Loader2 className="h-6 w-6 animate-spin text-[var(--color-text-muted)]" />
@@ -214,7 +245,7 @@ export default function HistoryDuplicatesPage() {
                                 {t("historyDuplicates.summaryGroups", { count: groups.length })}
                             </span>
                             <span>
-                                {t("historyDuplicates.summarySuggested", { count: suggestedCount })}
+                                {t("historyDuplicates.summarySuggested", { count: candidateCount })}
                             </span>
                             {shortIntervalGroupCount > 0 && (
                                 <span>
@@ -260,15 +291,12 @@ export default function HistoryDuplicatesPage() {
                                             )}
                                         </div>
                                         <div className="flex flex-col gap-2">
-                                            {group.entries.map((entry) => {
-                                                const start = new Date(entry.watchedAt);
-                                                const end =
-                                                    group.runtime != null
-                                                        ? new Date(
-                                                              start.getTime() +
-                                                                  group.runtime * 60000,
-                                                          )
-                                                        : null;
+                                            {group.entries.map((entry, index) => {
+                                                const eventTime = Date.parse(entry.watchedAt);
+                                                const gap = validGapFromPrevious(
+                                                    entry,
+                                                    group.entries[index - 1],
+                                                );
                                                 return (
                                                     <label
                                                         key={entry.id}
@@ -280,35 +308,28 @@ export default function HistoryDuplicatesPage() {
                                                             onChange={() => toggle(entry.id)}
                                                         />
                                                         <span className="tabular-nums">
-                                                            {start.toLocaleString()}
-                                                            {end && (
-                                                                <span className="text-[var(--color-text-muted)]">
-                                                                    {" → "}
-                                                                    {end.toLocaleTimeString([], {
-                                                                        hour: "2-digit",
-                                                                        minute: "2-digit",
-                                                                    })}
-                                                                </span>
-                                                            )}
+                                                            {Number.isFinite(eventTime)
+                                                                ? new Date(
+                                                                      eventTime,
+                                                                  ).toLocaleString()
+                                                                : t(
+                                                                      "historyDuplicates.eventTimeUnknown",
+                                                                  )}
                                                         </span>
-                                                        {entry.gapFromPreviousHours !== null && (
+                                                        {gap !== null && (
                                                             <span className="text-xs text-[var(--color-text-muted)]">
-                                                                {formatGap(
-                                                                    entry.gapFromPreviousHours,
-                                                                )}
+                                                                {formatGap(gap)}
                                                             </span>
                                                         )}
-                                                        {overlapsPrevious(entry, group.runtime) && (
-                                                            <Tag
-                                                                color="rose"
-                                                                variant="outline"
-                                                                size="sm"
-                                                                className="rounded-full px-2 py-0.5"
-                                                            >
+                                                        {isGapShorterThanRuntime(
+                                                            gap,
+                                                            group.runtime,
+                                                        ) && (
+                                                            <span className="text-xs text-[var(--color-text-muted)]">
                                                                 {t(
                                                                     "historyDuplicates.overlapsPrevious",
                                                                 )}
-                                                            </Tag>
+                                                            </span>
                                                         )}
                                                     </label>
                                                 );

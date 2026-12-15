@@ -9,7 +9,10 @@ import {
     uniqueIndex,
     index,
     bigint,
+    check,
+    uuid,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 
 // ─── Users ────────────────────────────────────────────────────────────────────
 
@@ -22,13 +25,220 @@ export const users = pgTable(
         traktUsername: text("trakt_username"),
         traktAccessToken: text("trakt_access_token"),
         traktRefreshToken: text("trakt_refresh_token"),
-        tokenExpiresAt: timestamp("token_expires_at", {
-            withTimezone: true,
-        }),
+        // These physical columns are timestamp without time zone. New credential
+        // writes use UTC wall time; Drizzle must not parse it in the process TZ.
+        tokenExpiresAt: timestamp("token_expires_at"),
+        createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+        updatedAt: timestamp("updated_at").defaultNow().notNull(),
+    },
+    (t) => [uniqueIndex("users_local_username_idx").on(t.localUsername)],
+);
+
+// A single-use refresh token must never be dispatched again after any outcome.
+export const traktRefreshAttempts = pgTable("trakt_refresh_attempts", {
+    tokenFingerprint: text("token_fingerprint").primaryKey(),
+    attemptedAt: timestamp("attempted_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// ─── RSS push ─────────────────────────────────────────────────────────────────
+
+import { jsonb as rssJsonb } from "drizzle-orm/pg-core";
+
+export const rssTemplates = pgTable(
+    "rss_templates",
+    {
+        id: serial("id").primaryKey(),
+        userId: integer("user_id")
+            .notNull()
+            .references(() => users.id, { onDelete: "cascade" }),
+        name: text("name").notNull(),
+        source: text("source").notNull(),
+        config: rssJsonb("config").notNull(),
         createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
         updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
     },
-    (t) => [uniqueIndex("users_local_username_idx").on(t.localUsername)],
+    (t) => [index("rss_templates_user_idx").on(t.userId)],
+);
+
+export const rssDrafts = pgTable(
+    "rss_drafts",
+    {
+        id: serial("id").primaryKey(),
+        userId: integer("user_id")
+            .notNull()
+            .references(() => users.id, { onDelete: "cascade" }),
+        templateId: integer("template_id")
+            .notNull()
+            .references(() => rssTemplates.id),
+        requestId: text("request_id").notNull(),
+        payloadHash: text("payload_hash").notNull(),
+        feedUrlCipher: text("feed_url_cipher").notNull(),
+        binding: rssJsonb("binding").notNull(),
+        templateSnapshot: rssJsonb("template_snapshot").notNull(),
+        status: text("status").notNull().default("draft"),
+        preview: rssJsonb("preview"),
+        remoteTaskId: integer("remote_task_id"),
+        error: text("error"),
+        createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+        updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+    },
+    (t) => [
+        uniqueIndex("rss_drafts_user_request_idx").on(t.userId, t.requestId),
+        uniqueIndex("rss_drafts_user_payload_idx").on(t.userId, t.payloadHash),
+        index("rss_drafts_user_idx").on(t.userId),
+    ],
+);
+
+export const rssLifecyclePolicies = pgTable(
+    "rss_lifecycle_policies",
+    {
+        draftId: integer("draft_id")
+            .primaryKey()
+            .references(() => rssDrafts.id, { onDelete: "cascade" }),
+        enabled: boolean("enabled").notNull().default(false),
+        intervalMinutes: integer("interval_minutes").notNull().default(60),
+        revision: integer("revision").notNull().default(1),
+        checkSequence: integer("check_sequence").notNull().default(0),
+        lastFingerprint: text("last_fingerprint"),
+        lastStartedAt: timestamp("last_started_at", { withTimezone: true }),
+        lastCheckedAt: timestamp("last_checked_at", { withTimezone: true }),
+        lastOutcome: text("last_outcome"),
+        nextRunAt: timestamp("next_run_at", { withTimezone: true }).notNull().defaultNow(),
+        updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [
+        index("rss_lifecycle_policies_due_idx").on(t.enabled, t.nextRunAt),
+        check(
+            "rss_lifecycle_policies_bounds",
+            sql`${t.intervalMinutes} between 5 and 1440 and ${t.revision} > 0 and ${t.checkSequence} >= 0`,
+        ),
+    ],
+);
+
+export const rssLifecycleChecks = pgTable(
+    "rss_lifecycle_checks",
+    {
+        id: serial("id").primaryKey(),
+        draftId: integer("draft_id")
+            .notNull()
+            .references(() => rssDrafts.id, { onDelete: "cascade" }),
+        sequence: integer("sequence").notNull(),
+        policyRevision: integer("policy_revision").notNull(),
+        fingerprint: text("fingerprint").notNull(),
+        decision: text("decision").notNull(),
+        preview: rssJsonb("preview"),
+        errorCode: text("error_code"),
+        trigger: text("trigger").notNull(),
+        startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+        createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [
+        uniqueIndex("rss_lifecycle_checks_sequence_idx").on(t.draftId, t.sequence),
+        index("rss_lifecycle_checks_recent_idx").on(t.draftId, t.createdAt),
+        check(
+            "rss_lifecycle_checks_bounds",
+            sql`${t.sequence} > 0 and ${t.policyRevision} > 0 and ${t.trigger} in ('manual', 'scheduled')`,
+        ),
+        check(
+            "rss_lifecycle_checks_readonly",
+            sql`coalesce((
+        (${t.decision} = 'error' and ${t.preview} is null and ${t.errorCode} = 'preview-read-failed') or
+        (${t.decision} in ('pause-candidate', 'keep', 'blocked') and ${t.errorCode} is null and
+        jsonb_typeof(${t.preview}) = 'object' and ${t.preview}->>'decision' = ${t.decision} and
+        ${t.preview}->'readOnly' = 'true'::jsonb and ${t.preview}->'executionAllowed' = 'false'::jsonb and
+        ${t.preview}->'remoteVerified' = 'false'::jsonb and ${t.preview}->>'freshness' = 'unverified')
+    ), false)`,
+        ),
+    ],
+);
+
+export const rssPauseActions = pgTable(
+    "rss_pause_actions",
+    {
+        id: serial("id").primaryKey(),
+        userId: integer("user_id")
+            .notNull()
+            .references(() => users.id, { onDelete: "restrict" }),
+        operationKey: text("operation_key").notNull(),
+        connectionNamespace: text("connection_namespace").notNull(),
+        connectionGeneration: bigint("connection_generation", { mode: "number" }).notNull(),
+        remoteTaskId: integer("remote_task_id").notNull(),
+        requestDigest: text("request_digest").notNull(),
+        claimToken: uuid("claim_token").notNull(),
+        status: text("status").notNull().default("started"),
+        resultCode: text("result_code"),
+        resultPhase: text("result_phase"),
+        createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+        finishedAt: timestamp("finished_at", { withTimezone: true }),
+    },
+    (t) => [
+        uniqueIndex("rss_pause_actions_user_key_idx").on(t.userId, t.operationKey),
+        uniqueIndex("rss_pause_actions_pending_target_idx")
+            .on(t.userId, t.connectionNamespace, t.connectionGeneration, t.remoteTaskId)
+            .where(sql`${t.status} in ('started', 'uncertain')`),
+        check(
+            "rss_pause_actions_bounds",
+            sql`${t.userId} > 0 and ${t.remoteTaskId} between 1 and 2147483647 and
+                ${t.connectionGeneration} between 1 and 9007199254740991 and
+                length(${t.operationKey}) = 64 and ${t.operationKey} ~ '^[a-f0-9]{64}$' and
+                length(${t.connectionNamespace}) = 64 and ${t.connectionNamespace} ~ '^[a-f0-9]{64}$' and
+                length(${t.requestDigest}) = 64 and ${t.requestDigest} ~ '^[a-f0-9]{64}$'`,
+        ),
+        check(
+            "rss_pause_actions_outcome",
+            sql`coalesce((
+                (${t.status} = 'started' and ${t.resultCode} is null and ${t.resultPhase} is null and ${t.finishedAt} is null) or
+                (${t.status} = 'not_attempted' and ${t.resultCode} in (
+                    'PAUSE_NOT_OPTED_IN', 'SCHEDULER_REBUILD_NOT_ACCEPTED', 'INVALID_INPUT',
+                    'PRE_READ_FAILED', 'TARGET_NOT_UNIQUE', 'TARGET_UNSUPPORTED', 'SNAPSHOT_MISMATCH'
+                ) and ${t.resultPhase} is null and ${t.finishedAt} is not null) or
+                (${t.status} in ('disabled_observed_without_post', 'handler_ack_and_disabled_observed') and
+                    ${t.resultCode} is null and ${t.resultPhase} is null and ${t.finishedAt} is not null) or
+                (${t.status} = 'uncertain' and ${t.finishedAt} is not null and (
+                    (${t.resultPhase} = 'post' and ${t.resultCode} in ('POST_EXCEPTION', 'ACK_UNACCEPTED')) or
+                    (${t.resultPhase} = 'readback' and ${t.resultCode} in ('READBACK_FAILED', 'READBACK_MISMATCH')) or
+                    (${t.resultPhase} = 'unknown' and ${t.resultCode} = 'ADAPTER_EXCEPTION')
+                ))
+            ), false)`,
+        ),
+    ],
+);
+
+export const rssConnections = pgTable(
+    "rss_connections",
+    {
+        userId: integer("user_id")
+            .primaryKey()
+            .references(() => users.id, { onDelete: "cascade" }),
+        origin: text("origin").notNull(),
+        readTokenCipher: text("read_token_cipher"),
+        sessionCookieCipher: text("session_cookie_cipher"),
+        allowCreateDisabled: boolean("allow_create_disabled").notNull().default(false),
+        revision: integer("revision").notNull().default(0),
+        updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+    },
+    (t) => [check("rss_connections_revision_bounds", sql`${t.revision} >= 0`)],
+);
+
+export const rssExtensionKeys = pgTable(
+    "rss_extension_keys",
+    {
+        id: serial("id").primaryKey(),
+        userId: integer("user_id")
+            .notNull()
+            .references(() => users.id, { onDelete: "cascade" }),
+        label: text("label").notNull(),
+        tokenHash: text("token_hash").notNull(),
+        prefix: text("prefix").notNull(),
+        expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+        revokedAt: timestamp("revoked_at", { withTimezone: true }),
+        lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+        createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    },
+    (t) => [
+        uniqueIndex("rss_extension_keys_hash_idx").on(t.tokenHash),
+        index("rss_extension_keys_user_idx").on(t.userId),
+    ],
 );
 
 // ─── Shows ────────────────────────────────────────────────────────────────────
@@ -300,6 +510,8 @@ export const userSettings = pgTable("user_settings", {
     jellyfinUrl: text("jellyfin_url"),
     jellyfinApiKey: text("jellyfin_api_key"),
     jellyfinAutoDeleteLibraryIds: text("jellyfin_auto_delete_library_ids"),
+    // 删除专用的稳定账户绑定；未配置时拒删，不回退到用户名或首个用户。
+    jellyfinAutoDeleteUserId: text("jellyfin_auto_delete_user_id"),
     // 自动删除总开关：默认关闭，job 开头检查；关闭时 Phase 1/2 均不执行
     jellyfinAutoDeleteEnabled: boolean("jellyfin_auto_delete_enabled").notNull().default(false),
     notificationEventTypes: text("notification_event_types"),

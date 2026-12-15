@@ -11,3 +11,4 @@ apps/web/public
 **/*.min.css
 test-results
 playwright-report
+docs/watch-history-audit/*.html

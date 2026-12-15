@@ -37,6 +37,12 @@ class SelectBuilder implements PromiseLike<RowsResult> {
     where() {
         return this;
     }
+    limit() {
+        return this;
+    }
+    orderBy() {
+        return this;
+    }
     then<T1 = RowsResult, T2 = never>(
         ok?: ((value: RowsResult) => T1 | PromiseLike<T1>) | null,
         fail?: ((reason: unknown) => T2 | PromiseLike<T2>) | null,
@@ -119,8 +125,19 @@ describe("GET /search", () => {
                 { show: null },
             ]),
         });
+        // Queue: 1) local pattern search 2) local watchlist 3) trakt-id enrichment 4) watchlist
         dbMockState.db = createMockDb([
-            [{ id: 50, traktId: 1, posterPath: "/p.jpg" }],
+            [
+                {
+                    id: 50,
+                    traktId: 1,
+                    slug: "show-a",
+                    tmdbId: 100,
+                    title: "Show A",
+                    firstAired: "2020-01-01",
+                    posterPath: "/p.jpg",
+                },
+            ],
             [{ showId: 50 }],
         ]);
 
@@ -133,6 +150,78 @@ describe("GET /search", () => {
             posterPath: "/p.jpg",
             inWatchlist: true,
         });
+    });
+
+    it("returns local shows matching by translated name, ahead of Trakt results", async () => {
+        traktMockState.client = createMockTrakt({
+            searchShows: vi.fn().mockResolvedValue([
+                {
+                    show: {
+                        ids: { trakt: 2, slug: "show-b", tmdb: 200 },
+                        title: "Other Show",
+                        year: 2021,
+                    },
+                },
+            ]),
+        });
+        dbMockState.db = createMockDb([
+            [
+                {
+                    id: 60,
+                    traktId: 77,
+                    slug: "conan",
+                    tmdbId: 30983,
+                    title: "Detective Conan",
+                    firstAired: "1996-01-08",
+                    posterPath: "/conan.jpg",
+                },
+            ],
+            [],
+            [],
+            [],
+        ]);
+
+        const res = await app().request("/search?q=柯南&type=show");
+        const body = (await res.json()) as { data: Array<Record<string, unknown>> };
+        // Local match first, external Trakt result after, no dedupe conflict
+        expect(body.data).toHaveLength(2);
+        expect(body.data[0]).toMatchObject({ localId: 60, inWatchlist: false });
+        expect(body.data[1]).toMatchObject({ traktId: 2, localId: null });
+    });
+
+    it("deduplicates Trakt results that are already covered by a local match", async () => {
+        traktMockState.client = createMockTrakt({
+            searchShows: vi.fn().mockResolvedValue([
+                {
+                    show: {
+                        ids: { trakt: 77, slug: "conan", tmdb: 30983 },
+                        title: "Detective Conan",
+                        year: 1996,
+                    },
+                },
+            ]),
+        });
+        dbMockState.db = createMockDb([
+            [
+                {
+                    id: 60,
+                    traktId: 77,
+                    slug: "conan",
+                    tmdbId: 30983,
+                    title: "Detective Conan",
+                    firstAired: "1996-01-08",
+                    posterPath: "/conan.jpg",
+                },
+            ],
+            [],
+            [],
+            [],
+        ]);
+
+        const res = await app().request("/search?q=conan&type=show");
+        const body = (await res.json()) as { data: Array<Record<string, unknown>> };
+        expect(body.data).toHaveLength(1);
+        expect(body.data[0]).toMatchObject({ localId: 60 });
     });
 
     it("maps movie results similarly when type=movie", async () => {
@@ -160,6 +249,7 @@ describe("GET /search", () => {
                 .fn()
                 .mockRejectedValue(new traktMockState.TraktApiError("rate limited")),
         });
+        dbMockState.db = createMockDb([[], []]);
 
         const res = await app().request("/search?q=batman&type=show");
         expect(res.status).toBe(502);
@@ -172,10 +262,63 @@ describe("GET /search", () => {
         traktMockState.client = createMockTrakt({
             searchShows: vi.fn().mockRejectedValue(new Error("boom")),
         });
+        dbMockState.db = createMockDb([[], []]);
 
         const res = await app().request("/search?q=batman&type=show");
         expect(res.status).toBe(500);
     });
+
+    // 本次 followup 新增：相同外部 ID 的两份不同字段，明确要求唯一且保留本地字段。
+    it.each(["show", "movie"] as const)(
+        "followup %s 相同 TraktId 去重并保留本地字段",
+        async (type) => {
+            const local = {
+                id: 701,
+                traktId: 77,
+                slug: "local-slug",
+                tmdbId: 7077,
+                title: "本地保留标题",
+                firstAired: "2001-01-02",
+                releaseDate: "2001-01-02",
+                posterPath: "/local.jpg",
+            };
+            const external = {
+                ids: { trakt: 77, slug: "external-slug", tmdb: 9900 },
+                title: "外部不得覆盖标题",
+                year: 2025,
+            };
+            const trakt = createMockTrakt({
+                searchShows: vi.fn().mockResolvedValue(type === "show" ? [{ show: external }] : []),
+                searchMovies: vi
+                    .fn()
+                    .mockResolvedValue(type === "movie" ? [{ movie: external }] : []),
+            });
+            traktMockState.client = trakt;
+            const watchRow = type === "show" ? { showId: 701 } : { movieId: 701 };
+            dbMockState.db = createMockDb([
+                [local],
+                [watchRow],
+                [{ id: 701, traktId: 77, posterPath: "/enrichment.jpg" }],
+                [watchRow],
+            ]);
+            const res = await app().request(`/search?q=本地&type=${type}`);
+            expect(res.status).toBe(200);
+            const body = (await res.json()) as { data: Array<Record<string, unknown>> };
+            expect(body.data).toHaveLength(1);
+            expect(body.data[0]).toMatchObject({
+                type,
+                localId: 701,
+                traktId: 77,
+                slug: "local-slug",
+                tmdbId: 7077,
+                title: "本地保留标题",
+                year: 2001,
+                posterPath: "/local.jpg",
+                inWatchlist: true,
+            });
+            expect(new Set(body.data.map((row) => row.traktId)).size).toBe(body.data.length);
+        },
+    );
 });
 
 describe("POST /search/watchlist-add", () => {

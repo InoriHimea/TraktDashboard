@@ -284,6 +284,39 @@ export async function getTmdbSeason(
     });
 }
 
+// Destructive-action preflight must observe this request's provider response. Unlike
+// forceRefresh on the display cache, these readers never fall back or write cache rows.
+function assertDeletionMetadataIds(tmdbId: number, userId: number, seasonNumber?: number): void {
+    if (
+        !Number.isSafeInteger(tmdbId) ||
+        tmdbId <= 0 ||
+        !Number.isSafeInteger(userId) ||
+        userId <= 0 ||
+        (seasonNumber !== undefined && (!Number.isSafeInteger(seasonNumber) || seasonNumber < 0))
+    ) {
+        throw new Error("Invalid deletion metadata request");
+    }
+}
+
+export async function getTmdbShowForDeletion(tmdbId: number, userId: number): Promise<unknown> {
+    assertDeletionMetadataIds(tmdbId, userId);
+    return tmdbFetch<unknown>(`/tv/${tmdbId}`, undefined, userId);
+}
+
+export async function getTmdbMovieForDeletion(tmdbId: number, userId: number): Promise<unknown> {
+    assertDeletionMetadataIds(tmdbId, userId);
+    return tmdbFetch<unknown>(`/movie/${tmdbId}`, undefined, userId);
+}
+
+export async function getTmdbSeasonForDeletion(
+    tmdbId: number,
+    seasonNumber: number,
+    userId: number,
+): Promise<unknown> {
+    assertDeletionMetadataIds(tmdbId, userId, seasonNumber);
+    return tmdbFetch<unknown>(`/tv/${tmdbId}/season/${seasonNumber}`, undefined, userId);
+}
+
 export function getTmdbImageUrl(path: string | null, size = "w500"): string | null {
     if (!path) return null;
     return `https://image.tmdb.org/t/p/${size}${path}`;

@@ -25,7 +25,7 @@ async function recalcMovieProgress(userId: number, movieId: number): Promise<voi
     const [{ count, lastWatched }] = await db
         .select({
             count: sql<number>`count(distinct (${watchHistory.movieId}, ${watchHistory.watchedAt}, ${watchHistory.source}))`,
-            lastWatched: sql<Date | null>`max(watched_at)`,
+            lastWatched: sql<Date | null>`max(watched_at)`.mapWith(watchHistory.watchedAt),
         })
         .from(watchHistory)
         .where(

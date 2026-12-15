@@ -141,6 +141,48 @@
       "when": 1787788800000,
       "tag": "0019_local_auth",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1791734400000,
+      "tag": "0020_rss_push",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1792195200000,
+      "tag": "0021_rss_lifecycle_planner",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1792602301142,
+      "tag": "0022_rss_pause_actions",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1792861993043,
+      "tag": "0023_rss_connection_revision",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1793131312744,
+      "tag": "0024_jellyfin_delete_user_binding",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1795240800000,
+      "tag": "0025_trakt_refresh_attempts",
+      "breakpoints": true
     }
   ]
 }

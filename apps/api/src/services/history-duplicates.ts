@@ -2,47 +2,8 @@ import { getDb, watchHistory, episodes, shows, movies } from "@trakt-dashboard/d
 import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { HistoryDuplicateEntry, HistoryDuplicateGroup } from "@trakt-dashboard/types";
 
-export interface ClusterEntry {
-    id: number;
-    watchedAt: string;
-}
-
-export interface Burst {
-    /** Entry ids in this burst, sorted ascending by watchedAt. */
-    entryIds: number[];
-}
-
-/**
- * Chains entries into "bursts" of consecutive watches no more than `windowHours`
- * apart. Chain-based (not whole-group-span) clustering matters: a genuine rewatch
- * months later must not suppress detection of a same-day duplicate sitting right
- * next to either watch, which a whole-span check would miss entirely.
- */
-export function clusterBursts(entries: ClusterEntry[], windowHours: number): Burst[] {
-    if (entries.length === 0) return [];
-
-    const sorted = [...entries].sort(
-        (a, b) => new Date(a.watchedAt).getTime() - new Date(b.watchedAt).getTime(),
-    );
-    const windowMs = windowHours * 60 * 60 * 1000;
-
-    const bursts: Burst[] = [];
-    let current: ClusterEntry[] = [sorted[0]];
-
-    for (let i = 1; i < sorted.length; i++) {
-        const prev = current[current.length - 1];
-        const gapMs = new Date(sorted[i].watchedAt).getTime() - new Date(prev.watchedAt).getTime();
-        if (gapMs <= windowMs) {
-            current.push(sorted[i]);
-        } else {
-            bursts.push({ entryIds: current.map((e) => e.id) });
-            current = [sorted[i]];
-        }
-    }
-    bursts.push({ entryIds: current.map((e) => e.id) });
-
-    return bursts;
-}
+import { clusterBursts, type ClusterEntry } from "./history-clusters.js";
+export { clusterBursts, type ClusterEntry, type Burst } from "./history-clusters.js";
 
 function enrichGroup(
     meta: Omit<HistoryDuplicateGroup, "entries">,

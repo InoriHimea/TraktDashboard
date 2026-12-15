@@ -2,7 +2,10 @@ import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const dbMockState = vi.hoisted(() => ({ db: null as unknown }));
-const schedulerMockState = vi.hoisted(() => ({ registerUserSyncJob: vi.fn() }));
+const schedulerMockState = vi.hoisted(() => ({
+    registerUserSyncJob: vi.fn(),
+    registerUserJellyfinCollectionJob: vi.fn(),
+}));
 const syncMockState = vi.hoisted(() => ({ triggerFullSync: vi.fn() }));
 
 vi.mock("@trakt-dashboard/db", async () => {
@@ -13,6 +16,7 @@ vi.mock("@trakt-dashboard/db", async () => {
 
 vi.mock("../jobs/scheduler.js", () => ({
     registerUserSyncJob: schedulerMockState.registerUserSyncJob,
+    registerUserJellyfinCollectionJob: schedulerMockState.registerUserJellyfinCollectionJob,
 }));
 
 vi.mock("../services/sync.js", () => ({
@@ -89,8 +93,10 @@ beforeEach(() => {
     process.env.TRAKT_CLIENT_ID = "client-id";
     process.env.TRAKT_CLIENT_SECRET = "client-secret";
     process.env.TRAKT_REDIRECT_URI = "http://localhost/auth/callback";
+    delete process.env.TRAKT_AUTH_MODE;
     delete process.env.FRONTEND_URL;
     schedulerMockState.registerUserSyncJob.mockResolvedValue(undefined);
+    schedulerMockState.registerUserJellyfinCollectionJob.mockResolvedValue(undefined);
     syncMockState.triggerFullSync.mockResolvedValue(undefined);
 });
 
@@ -117,6 +123,7 @@ describe("POST /auth/local/register", () => {
         });
         expect(res.headers.get("set-cookie")).toContain("session=");
         expect(res.headers.get("set-cookie")).not.toContain("Secure");
+        expect(schedulerMockState.registerUserJellyfinCollectionJob).toHaveBeenCalledWith(4);
         expect(dbMockState.db).toBeDefined();
     });
 
@@ -234,6 +241,56 @@ describe("POST /auth/local/login", () => {
         expect(await res.json()).toEqual({ ok: false, error: "Invalid username or password" });
     });
 });
+it("blocks in-app Trakt authorization before network or sync effects in PKCE mode", async () => {
+    process.env.TRAKT_AUTH_MODE = "pkce";
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    for (const [method, path] of [
+        ["GET", "/auth/trakt"],
+        ["GET", "/auth/callback?code=synthetic&state=synthetic"],
+        ["POST", "/auth/trakt/device"],
+        ["POST", "/auth/trakt/device/poll"],
+    ]) {
+        const response = await app().request(path, { method });
+        expect(response.status).toBe(409);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(syncMockState.triggerFullSync).not.toHaveBeenCalled();
+});
+
+describe("POST /auth/trakt/device", () => {
+    it("starts device authorization for a signed-in user", async () => {
+        process.env.TRAKT_AUTH_MODE = "device";
+        const { signToken } = await import("../middleware/auth.js");
+        const session = await signToken(1);
+        vi.stubGlobal(
+            "fetch",
+            vi.fn().mockResolvedValue(
+                jsonResponse(200, {
+                    device_code: "device-code",
+                    user_code: "ABCD-1234",
+                    verification_url: "https://trakt.tv/activate",
+                    expires_in: 600,
+                    interval: 5,
+                }),
+            ),
+        );
+
+        const res = await app().request("/auth/trakt/device", {
+            method: "POST",
+            headers: { Cookie: `session=${session}` },
+        });
+
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({
+            userCode: "ABCD-1234",
+            verificationUrl: "https://trakt.tv/activate",
+            expiresIn: 600,
+            interval: 5,
+        });
+    });
+});
+
 describe("GET /auth/trakt", () => {
     it("redirects to Trakt's authorize URL with a state cookie set", async () => {
         const res = await app().request("/auth/trakt", { redirect: "manual" });

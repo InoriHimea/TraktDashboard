@@ -20,11 +20,24 @@ vi.mock("../../components/UpNextBanner", () => ({
 beforeEach(() => {
     vi.clearAllMocks();
     mocks.useShowsProgress.mockReturnValue({
-        data: [{ show: { id: 1, title: "Breaking Bad" } }],
+        data: {
+            pages: [
+                {
+                    data: [{ show: { id: 1, title: "Breaking Bad" } }],
+                    total: 1,
+                    limit: 50,
+                    offset: 0,
+                },
+            ],
+            pageParams: [0],
+        },
         isLoading: false,
         error: null,
         isFetching: false,
         refetch: vi.fn(),
+        fetchNextPage: vi.fn(),
+        hasNextPage: false,
+        isFetchingNextPage: false,
     });
 });
 

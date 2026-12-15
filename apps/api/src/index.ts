@@ -1,6 +1,6 @@
-import "./load-env.js";
+import { healthOnly, queueWorkerEnabled } from "./startup-mode.js";
 import { Hono } from "hono";
-import { cors } from "hono/cors";
+import { appCors } from "./middleware/cors.js";
 import { logger } from "hono/logger";
 import { authRoutes } from "./routes/auth.js";
 import { showRoutes } from "./routes/shows.js";
@@ -25,31 +25,43 @@ import { backupRoutes } from "./routes/backup.js";
 import { systemRoutes } from "./routes/system.js";
 import { authMiddleware } from "./middleware/auth.js";
 import { startScheduler } from "./jobs/scheduler.js";
+import { startRssLifecyclePlanner } from "./jobs/rss-lifecycle-planner.js";
 import { encryptLegacyTokensAtRest } from "./lib/token-migration.js";
 import { runMigrations } from "@trakt-dashboard/db";
 
+import { rssRoutes, rssExtensionRoutes } from "./routes/rss.js";
+
 const app = new Hono();
 
+if (healthOnly) {
+    // A cutover probe must not serve routes that can write or refresh credentials.
+    app.use("*", async (c, next) => {
+        if (c.req.method !== "GET" || c.req.path !== "/health") {
+            return c.json({ error: "API is in health-only mode" }, 503);
+        }
+        await next();
+    });
+}
 app.use("*", logger());
-app.use(
-    "*",
-    cors({
-        origin: process.env.FRONTEND_URL || "http://localhost:5173",
-        credentials: true,
-        allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allowHeaders: ["Content-Type", "Authorization"],
-    }),
-);
+app.use("*", appCors);
 
 // Public routes
 app.route("/auth", authRoutes);
-app.get("/health", (c) => c.json({ ok: true, ts: new Date().toISOString() }));
+app.get("/health", (c) =>
+    c.json({
+        ok: true,
+        ts: new Date().toISOString(),
+        ...(healthOnly ? { mode: "health-only" } : {}),
+    }),
+);
+app.route("/rss-extension", rssExtensionRoutes);
 
 // Protected routes
 const api = new Hono();
 api.use("*", authMiddleware);
 api.route("/shows", showRoutes);
 api.route("/movies", movieRoutes);
+api.route("/rss", rssRoutes);
 api.route("/sync", syncRoutes);
 api.route("/stats", statsRoutes);
 api.route("/settings", settingsRoutes);
@@ -80,22 +92,27 @@ app.onError((err, c) => {
 
 const port = parseInt(process.env.API_PORT || "3001");
 
-// Block startup until migrations complete — prevents schema/DB mismatch on first request.
-// Exit on failure rather than serving requests against a broken schema.
-await runMigrations().catch((err) => {
-    console.error("[db] Migration failed — shutting down to prevent schema mismatch:", err);
-    process.exit(1);
-});
+if (!healthOnly) {
+    // Exit on migration failure rather than serving against a broken schema.
+    await runMigrations().catch((err) => {
+        console.error("[db] Migration failed — shutting down to prevent schema mismatch:", err);
+        process.exit(1);
+    });
 
-startScheduler().catch((err) => {
-    console.error("[scheduler] Failed to start:", err);
-});
-
-encryptLegacyTokensAtRest()
-    .then((n) => {
-        if (n > 0) console.log(`[security] Encrypted ${n} legacy plaintext token row(s) at rest`);
-    })
-    .catch((err) => console.error("[security] Token at-rest migration failed:", err));
+    // Independent, default-off local advice; does not execute NAS tasks.
+    startRssLifecyclePlanner();
+    if (queueWorkerEnabled) {
+        startScheduler().catch((err) => {
+            console.error("[scheduler] Failed to start:", err);
+        });
+    }
+    encryptLegacyTokensAtRest()
+        .then((n) => {
+            if (n > 0)
+                console.log(`[security] Encrypted ${n} legacy plaintext token row(s) at rest`);
+        })
+        .catch((err) => console.error("[security] Token at-rest migration failed:", err));
+}
 
 console.log(`🚀 API running on http://localhost:${port}`);
 

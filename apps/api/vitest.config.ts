@@ -1,11 +1,14 @@
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 
 // Explicit API test configuration (P1-T06). Node environment, no DOM.
 export default defineConfig({
     test: {
         environment: "node",
         globals: true,
-        include: ["src/**/*.{test,spec}.ts"],
+        include: ["src/**/*.{test,spec}.ts", "cli-tests/rss-lifecycle-mapping-audit.test.ts"],
+        // TD-020's private PostgreSQL contract only passes inside its approved controller,
+        // which runs it with its own config (td020-pg-vitest.config.mjs).
+        exclude: [...configDefaults.exclude, "src/__tests__/jellyfin-settings-postgres.test.ts"],
         coverage: {
             provider: "v8",
             reporter: ["text", "json-summary", "html"],

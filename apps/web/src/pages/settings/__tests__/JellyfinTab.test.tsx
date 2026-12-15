@@ -91,6 +91,18 @@ function baseProps(overrides: Partial<Parameters<typeof JellyfinTab>[0]> = {}) {
         setJellyfinUrl: vi.fn(),
         jellyfinApiKey: "",
         setJellyfinApiKey: vi.fn(),
+        connectionSaving: false,
+        deletionBindingAvailable: true,
+        deletionConnectionDirty: false,
+        jellyfinAutoDeleteUserId: "11111111222233334444555555555555",
+        setJellyfinAutoDeleteUserId: vi.fn(),
+        jellyfinDeleteUsers: [],
+        jellyfinDeleteUsersLoading: false,
+        jellyfinDeleteUsersLoaded: false,
+        jellyfinDeleteUsersError: null,
+        loadJellyfinDeleteUsers: vi.fn(),
+        canEnableDeletion: true,
+        deletionBindingReady: true,
         jellyfinLibraries: [],
         jellyfinLibrariesLoading: false,
         loadJellyfinLibraries: vi.fn(),
@@ -119,6 +131,111 @@ function baseProps(overrides: Partial<Parameters<typeof JellyfinTab>[0]> = {}) {
 }
 
 describe("JellyfinTab", () => {
+    it("requires an explicit account choice and never selects the first loaded user", () => {
+        const change = vi.fn();
+        render(
+            <JellyfinTab
+                {...baseProps({
+                    jellyfinUrl: "http://synthetic.invalid",
+                    jellyfinApiKey: "***",
+                    jellyfinAutoDeleteUserId: "",
+                    setJellyfinAutoDeleteUserId: change,
+                    jellyfinDeleteUsers: [
+                        { id: "aaaaaaaa222233334444555555555555", name: "First", disabled: false },
+                    ],
+                    jellyfinDeleteUsersLoaded: true,
+                    canEnableDeletion: false,
+                    deletionBindingReady: false,
+                    deleteQueue: [QUEUE_MOVIE],
+                })}
+            />,
+        );
+        const selector = screen.getByRole("combobox", { name: "删除队列使用的 Jellyfin 用户" });
+        expect(selector).toHaveValue("");
+        expect(change).not.toHaveBeenCalled();
+        expect(screen.getByRole("checkbox", { name: "启用自动删除" })).toBeDisabled();
+        expect(screen.getByRole("button", { name: "立即删除" })).toBeDisabled();
+        expect(screen.getByRole("status")).toHaveTextContent("尚未绑定用户");
+        fireEvent.change(selector, { target: { value: "aaaaaaaa222233334444555555555555" } });
+        expect(change).toHaveBeenCalledWith("aaaaaaaa222233334444555555555555");
+    });
+
+    it("explains a dirty connection and disables loading and binding", () => {
+        const load = vi.fn();
+        render(
+            <JellyfinTab
+                {...baseProps({
+                    jellyfinUrl: "http://new.invalid",
+                    jellyfinApiKey: "key",
+                    deletionConnectionDirty: true,
+                    deletionBindingReady: false,
+                    canEnableDeletion: false,
+                    loadJellyfinDeleteUsers: load,
+                })}
+            />,
+        );
+        expect(screen.getByRole("combobox")).toBeDisabled();
+        fireEvent.click(screen.getByRole("button", { name: "加载用户" }));
+        expect(load).not.toHaveBeenCalled();
+        expect(screen.getByRole("status")).toHaveTextContent("请先保存连接配置");
+    });
+
+    it("does not allow disabled accounts and exposes loading errors near the selector", () => {
+        render(
+            <JellyfinTab
+                {...baseProps({
+                    jellyfinDeleteUsers: [
+                        {
+                            id: "11111111222233334444555555555555",
+                            name: "Disabled",
+                            disabled: true,
+                        },
+                    ],
+                    jellyfinDeleteUsersLoaded: true,
+                    canEnableDeletion: false,
+                    deletionBindingReady: false,
+                    jellyfinDeleteUsersError: "Synthetic load error",
+                })}
+            />,
+        );
+        expect(screen.getByRole("option", { name: /Disabled/ })).toBeDisabled();
+        expect(screen.getByRole("status")).toHaveTextContent("账户已停用");
+        expect(screen.getByRole("alert")).toHaveTextContent("Synthetic load error");
+    });
+
+    it("preserves the ability to turn an enabled switch off when binding is missing", () => {
+        const change = vi.fn();
+        render(
+            <JellyfinTab
+                {...baseProps({
+                    jellyfinAutoDeleteEnabled: true,
+                    jellyfinAutoDeleteUserId: "",
+                    canEnableDeletion: false,
+                    deletionBindingReady: false,
+                    setJellyfinAutoDeleteEnabled: change,
+                })}
+            />,
+        );
+        const control = screen.getByRole("checkbox", { name: "启用自动删除" });
+        expect(control).not.toBeDisabled();
+        fireEvent.click(control);
+        expect(change).toHaveBeenCalledWith(false);
+    });
+
+    it("shows unavailable binding rather than presenting it as a verified account", () => {
+        render(
+            <JellyfinTab
+                {...baseProps({
+                    deletionBindingAvailable: false,
+                    deletionBindingReady: false,
+                    canEnableDeletion: false,
+                })}
+            />,
+        );
+        expect(screen.getByRole("status")).toHaveTextContent("绑定状态不可用");
+        expect(screen.getByRole("combobox")).toBeDisabled();
+    });
+
     it("renders the URL/API key inputs and calls their setters on change", () => {
         const setJellyfinUrl = vi.fn();
         const setJellyfinApiKey = vi.fn();
@@ -198,7 +315,9 @@ describe("JellyfinTab", () => {
             />,
         );
         expect(
-            screen.getByText("自动删除已停用：不会标记新内容，队列中已有条目也不会被删除。"),
+            screen.getByText(
+                "保存后停用自动入队和定时执行，保留已有队列；队列立即删除仍需通过全部安全检查。",
+            ),
         ).toBeInTheDocument();
         fireEvent.click(screen.getByText("启用自动删除"));
         expect(setJellyfinAutoDeleteEnabled).toHaveBeenCalledWith(true);
@@ -210,7 +329,7 @@ describe("JellyfinTab", () => {
         );
         expect(
             screen.getByText(
-                "每日定时任务运行中：符合条件的内容将被标记，次日从 Jellyfin 删除文件。",
+                "保存后允许定时任务处理候选；未绑定用户、未通过双重已看或其他安全检查时仍会拒删。",
             ),
         ).toBeInTheDocument();
     });
@@ -288,7 +407,10 @@ describe("JellyfinTab", () => {
         expect(screen.getByText("Other Show · 整剧")).toBeInTheDocument();
         expect(screen.getByText("Some Movie")).toBeInTheDocument();
         expect(screen.getAllByText("永不删除")).toHaveLength(2); // EX_SEASON + EX_MOVIE
-        expect(screen.getByText("推迟至 8/1/2026")).toBeInTheDocument();
+        // The component formats the date in the runtime's default locale, which differs
+        // between a POSIX shell (2026-08-01) and an en-US one (8/1/2026).
+        const deferDate = new Date(EX_DEFER.deferUntil ?? "").toLocaleDateString();
+        expect(screen.getByText(`推迟至 ${deferDate}`)).toBeInTheDocument();
 
         fireEvent.click(screen.getAllByTitle("移除排除")[0]);
         expect(onRemoveExclusion).toHaveBeenCalled();

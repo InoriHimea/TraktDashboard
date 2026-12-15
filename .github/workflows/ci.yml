@@ -31,8 +31,47 @@ jobs:
               env:
                   TZ: America/Los_Angeles
 
+            - name: Verify isolated smoke contracts
+              run: |
+                  python3 -m unittest discover -s scripts/tests -p 'test_smoke_config.py'
+                  python3 -m unittest discover -s scripts/tests -p 'test_runtime_deps.py'
+                  python3 -B -m unittest discover -s scripts/tests -p 'test_verify_api_image.py'
+                  node --test scripts/tests/smoke-http.test.mjs
+
             - name: Run quality gate
               run: pnpm run ci
+
+    rss-postgres:
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Set up pnpm
+              uses: pnpm/action-setup@v4
+              with:
+                  run_install: false
+
+            - name: Set up Node.js
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: pnpm
+
+            - name: Install dependencies
+              run: pnpm install --frozen-lockfile
+
+            # Use installed binaries, not the runner's existing PostgreSQL service or data.
+            - name: Locate PostgreSQL binaries
+              run: |
+                  PG_BIN="$(pg_config --bindir)"
+                  test -x "$PG_BIN/initdb"
+                  test -x "$PG_BIN/pg_ctl"
+                  echo "$PG_BIN" >> "$GITHUB_PATH"
+
+            - name: Run isolated RSS PostgreSQL regressions
+              run: pnpm --filter @trakt-dashboard/api test:rss-postgres
 
     e2e:
         runs-on: ubuntu-24.04
@@ -127,10 +166,9 @@ jobs:
               run: docker build --progress=plain -t trakt-web:ci-${{ github.run_id }}-${{ github.run_attempt }} -f apps/web/Dockerfile .
 
     smoke-test:
-        # Keep the existing main-branch gate; PRs use the build-only gate above.
-        if: github.event_name == 'push'
         runs-on: ubuntu-latest
         needs: ci
+        timeout-minutes: 20
         # Job-level so every step's `docker compose ...` invocation can interpolate the
         # compose file (POSTGRES_PASSWORD has no default and errors the parse if unset).
         # Previously only the "Start services" step set these, so "Wait for healthy"
@@ -138,8 +176,10 @@ jobs:
         # until the outer `timeout 90` killed it — masked until now because the KeyDB
         # image pull below used to fail first and this step was never reached.
         env:
-            API_IMAGE: trakt-api:smoke
-            WEB_IMAGE: trakt-web:smoke
+            COMPOSE_FILE: docker-compose.yml:docker-compose.ci.yml
+            COMPOSE_PROJECT_NAME: rss-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+            API_IMAGE: trakt-api:rss-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+            WEB_IMAGE: trakt-web:rss-smoke-${{ github.run_id }}-${{ github.run_attempt }}
             POSTGRES_PASSWORD: smoke_ci_password
             TRAKT_CLIENT_ID: smoke_fake_id
             TRAKT_CLIENT_SECRET: smoke_fake_secret
@@ -149,61 +189,73 @@ jobs:
         steps:
             - uses: actions/checkout@v4
 
+            - name: Prepare isolated data directories
+              run: |
+                  DATA_ROOT="$(mktemp -d "$RUNNER_TEMP/rss-smoke.XXXXXXXX")"
+                  DATA_ROOT="$(realpath "$DATA_ROOT")"
+                  mkdir -m 0777 "$DATA_ROOT/postgres" "$DATA_ROOT/redis"
+                  printf 'SMOKE_DATA_ROOT=%s\nPOSTGRES_DATA_DIR=%s/postgres\nREDIS_DATA_DIR=%s/redis\n' \
+                    "$DATA_ROOT" "$DATA_ROOT" "$DATA_ROOT" >> "$GITHUB_ENV"
+
+            - name: Validate resolved smoke configuration
+              run: |
+                  docker compose --env-file /dev/null config --format json | \
+                    python3 scripts/verify-smoke-config.py --compose --data-root "$SMOKE_DATA_ROOT"
+
             - name: Build API image
-              run: docker build -t trakt-api:smoke -f apps/api/Dockerfile .
+              run: docker build -t "$API_IMAGE" -f apps/api/Dockerfile .
+
+            - name: Verify isolated API image startup and history sources
+              run: |
+                  IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$API_IMAGE")"
+                  python3 -B scripts/verify-api-image.py "$IMAGE_ID"
 
             - name: Build Web image
-              run: docker build -t trakt-web:smoke -f apps/web/Dockerfile .
+              run: docker build -t "$WEB_IMAGE" -f apps/web/Dockerfile .
 
-            - name: Start services
-              run: docker compose up -d
-
-            # `docker compose ps --format json` shape (single array vs NDJSON) varies by the
-            # compose CLI version on the runner, which previously broke the jq filter here
-            # outright ("Cannot index string with string Health") every single poll. Query
-            # each container's health directly via `docker inspect` instead — a plain string
-            # per container name, no JSON-shape ambiguity possible.
-            - name: Wait for all services to be healthy (max 90s)
+            # Pull/build before the no-egress application network starts.
+            - name: Verify image volume declarations
               run: |
-                  timeout 90 bash -c '
-                    until [ "$(docker inspect -f "{{.State.Health.Status}}" trakt-api trakt-db trakt-keydb trakt-web | sort -u)" = "healthy" ]; do
-                      echo "Waiting for services..."
-                      docker compose ps
-                      sleep 5
-                    done
-                  ' || {
-                    echo "::group::docker compose ps"
-                    docker compose ps
-                    echo "::endgroup::"
-                    echo "::group::trakt-web health status"
-                    docker inspect --format '{{json .State.Health}}' trakt-web
-                    echo "::endgroup::"
-                    echo "::group::trakt-web container logs"
-                    docker compose logs web
-                    echo "::endgroup::"
-                    exit 1
-                  }
+                  docker compose --env-file /dev/null pull postgres redis
+                  for SERVICE in postgres redis api web; do
+                    IMAGE="$(docker compose --env-file /dev/null config --format json | \
+                      python3 -c 'import json,sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$SERVICE")"
+                    docker image inspect "$IMAGE" --format '{{json (index .Config "Volumes")}}' | \
+                      python3 scripts/verify-smoke-config.py --image "$SERVICE"
+                  done
 
-            # index.html's <title> was rebranded to "MediaDash" at some point (manifest.json's
-            # PWA name is still "Trakt Dashboard" — an unrelated inconsistency, not this step's
-            # concern); this check was never updated and, like the rest of this job, was never
-            # actually reached until the earlier fixes in this same investigation.
-            - name: Verify nginx serves the SPA
-              run: curl -fsSL http://localhost/ | grep -q "MediaDash"
+            # Every service must have an enabled healthcheck, enforced by the config validator.
+            # Compose scopes the wait to this project and fails on missing/unhealthy services.
+            - name: Start services and wait for health (max 90s)
+              run: docker compose --env-file /dev/null up -d --wait --wait-timeout 90
 
-            - name: Verify API health endpoint
-              run: curl -fsS http://localhost:3001/health | jq -e '.ok == true'
+            # Use service DNS inside the internal network; publish no host ports.
+            # Stream the standalone probe over stdin, without mounts or importing the app.
+            - name: Verify internal HTTP contracts
+              run: |
+                  MAP_PATH="$(docker compose --env-file /dev/null exec -T web sh -c \
+                    'find /usr/share/nginx/html/assets -type f -name "*.map" -print -quit')"
+                  test -n "$MAP_PATH"
+                  MAP_PATH="${MAP_PATH#/usr/share/nginx/html}"
+                  docker compose --env-file /dev/null exec -T -w /tmp api bun - --run "$MAP_PATH" \
+                    < scripts/verify-smoke-http.mjs
+
+            - name: Report scoped service states on failure
+              if: ${{ failure() && env.SMOKE_DATA_ROOT != '' }}
+              run: docker compose --env-file /dev/null ps -a
 
             - name: Tear down
-              if: always()
-              run: docker compose down -v
+              if: ${{ always() && env.SMOKE_DATA_ROOT != '' }}
+              # Only this CI project's containers/network; host binds are not deleted by Compose.
+              # Synthetic bind data is left to the disposable GitHub runner's teardown.
+              run: docker compose --env-file /dev/null down
 
     # N6 batch 2: GitHub is only a mirror (primary remote is self-hosted), so a red
     # Actions run goes unseen unless it is pushed somewhere visible. Requires the
     # GOTIFY_URL / GOTIFY_TOKEN repository secrets; silently no-ops until they exist.
     notify-failure:
         runs-on: ubuntu-latest
-        needs: [ci, e2e, docker-build, smoke-test]
+        needs: [ci, rss-postgres, e2e, docker-build, smoke-test]
         if: failure()
         steps:
             - name: Push failure notification to Gotify

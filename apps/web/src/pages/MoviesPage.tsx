@@ -27,12 +27,17 @@ export default function MoviesPage() {
     }, [search]);
 
     const {
-        data: movies,
+        data,
         isLoading,
         error,
         refetch,
         isFetching,
+        fetchNextPage,
+        hasNextPage,
+        isFetchingNextPage,
     } = useMoviesProgress(filter, debouncedSearch);
+    const movies = data?.pages.flatMap((p) => p.data);
+    const total = data?.pages[0]?.total ?? 0;
 
     return (
         <MediaListPage
@@ -47,7 +52,7 @@ export default function MoviesPage() {
             error={error}
             isFetching={isFetching}
             onRetry={() => refetch()}
-            countLabel={t("movies.count", { count: movies?.length ?? 0 })}
+            countLabel={t("movies.count", { count: total })}
             loadingLabel={t("movies.loading")}
             errorLabel={t("movies.loadFailed")}
             emptyLabel={t("movies.empty")}
@@ -57,6 +62,9 @@ export default function MoviesPage() {
                 <MovieCard key={progress.movie.id} movie={progress} index={i} />
             )}
             hideFilters
+            hasMore={hasNextPage}
+            isLoadingMore={isFetchingNextPage}
+            onLoadMore={() => fetchNextPage()}
         />
     );
 }

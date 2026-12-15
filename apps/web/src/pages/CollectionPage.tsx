@@ -814,7 +814,7 @@ export default function CollectionPage() {
     const { data: items, isLoading } = useCollection(filter);
     const sync = useSyncCollection();
     const clearRemote = useClearRemoteCollection();
-    const { data: capacity } = useCollectionCapacity();
+    const { data: capacity } = useCollectionCapacity(false);
     const prune = usePruneRemoteCollection();
     const { toast } = useToast();
     const [clearConfirm, setClearConfirm] = useState(false);
@@ -892,11 +892,24 @@ export default function CollectionPage() {
                         )}
                     </div>
                     <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                        {/* Sync from Trakt */}
+                        {/* Sync from Jellyfin */}
                         <button
-                            onClick={() => sync.mutate()}
+                            onClick={() =>
+                                sync.mutate(undefined, {
+                                    onSuccess: (result) =>
+                                        toast(
+                                            t("collection.syncSuccess", {
+                                                added: String(result.added),
+                                                updated: String(result.updated),
+                                                skipped: String(result.skipped),
+                                            }),
+                                            "success",
+                                        ),
+                                    onError: () => toast(t("collection.syncFailed"), "error"),
+                                })
+                            }
                             disabled={sync.isPending}
-                            title={t("collection.syncFromTrakt")}
+                            title={t("collection.syncFromJellyfin")}
                             className="inline-flex items-center gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-text-muted)] transition-colors hover:border-[var(--color-accent)] hover:text-[var(--color-text)] disabled:opacity-50"
                         >
                             {sync.isPending ? (
@@ -908,7 +921,7 @@ export default function CollectionPage() {
                                 <RefreshCw size={14} />
                             )}
                             <span className="hidden sm:inline">
-                                {t("collection.syncFromTrakt")}
+                                {t("collection.syncFromJellyfin")}
                             </span>
                         </button>
 

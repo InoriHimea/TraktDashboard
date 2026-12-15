@@ -2,7 +2,11 @@ import { Queue, Worker } from "bullmq";
 import IORedis from "ioredis";
 import { getDb, users, userSettings, metadataCache } from "@trakt-dashboard/db";
 import { eq, lt } from "drizzle-orm";
-import { triggerIncrementalSync, resetStaleRunningSyncs } from "../services/sync.js";
+import {
+    triggerIncrementalSync,
+    resetStaleRunningSyncs,
+    syncCollectionFromJellyfin,
+} from "../services/sync.js";
 import { runScheduledBackup } from "../routes/backup.js";
 import { withTimeout } from "../lib/timeout.js";
 import { METADATA_MAX_AGE_HOURS } from "../services/tmdb.js";
@@ -132,10 +136,49 @@ export async function registerUserBackupJob(userId: number) {
     }
 }
 
+export function isAutoSyncDisabled(): boolean {
+    return (process.env.SYNC_SCHEDULER_ENABLED || "").trim().toLowerCase() === "false";
+}
+
+export async function registerUserJellyfinCollectionJob(userId: number) {
+    const queue = getSyncQueue();
+    const schedulerId = `jellyfin-collection-user-${userId}`;
+    if (process.env.JELLYFIN_COLLECTION_SCHEDULER_ENABLED?.trim().toLowerCase() === "false") {
+        await queue.removeJobScheduler(schedulerId).catch(() => {});
+        console.log(`[scheduler] Jellyfin Collection sync disabled for user ${userId}`);
+        return;
+    }
+    try {
+        await upsertScheduledJob(
+            queue,
+            schedulerId,
+            "jellyfin-collection-sync",
+            { userId },
+            { pattern: "0 5 * * *" },
+        );
+        console.log(`[scheduler] Registered daily Jellyfin Collection sync for user ${userId}`);
+    } catch (e) {
+        console.warn(
+            `[scheduler] Could not register Jellyfin Collection sync for user ${userId}:`,
+            e,
+        );
+    }
+}
+
 export async function registerUserSyncJob(userId: number) {
+    const schedulerId = `sync-user-${userId}`;
+    if (isAutoSyncDisabled()) {
+        // Deployments using TraktDash purely as an audit/restore archive disable the
+        // recurring pull; manual "Sync now" (enqueueSyncNow) and history restore stay available.
+        const queue = getSyncQueue();
+        await queue.removeJobScheduler(schedulerId).catch(() => {});
+        console.log(
+            `[scheduler] Auto sync disabled (SYNC_SCHEDULER_ENABLED=false); no job for user ${userId}`,
+        );
+        return;
+    }
     const queue = getSyncQueue();
     const intervalMinutes = await getUserSyncInterval(userId);
-    const schedulerId = `sync-user-${userId}`;
     try {
         await upsertScheduledJob(
             queue,
@@ -171,6 +214,18 @@ export async function startScheduler() {
                 const { userId } = job.data;
                 console.log(`[scheduler] Running incremental sync for user ${userId}`);
                 await triggerIncrementalSync(userId);
+            } else if (job.name === "jellyfin-collection-sync") {
+                const { userId } = job.data as { userId: number };
+                const result = await syncCollectionFromJellyfin(userId);
+                if (!result.configured) {
+                    console.warn(
+                        `[scheduler] Jellyfin Collection sync skipped for user ${userId}: not configured`,
+                    );
+                    return;
+                }
+                console.log(
+                    `[scheduler] Jellyfin Collection sync for user ${userId}: added=${result.added} updated=${result.updated} skipped=${result.skipped}`,
+                );
             } else if (job.name === "cleanup-cache") {
                 console.log(`[scheduler] Running metadata cache cleanup`);
                 try {
@@ -227,6 +282,7 @@ export async function startScheduler() {
     for (const user of allUsers) {
         await registerUserSyncJob(user.id);
         await registerUserBackupJob(user.id);
+        await registerUserJellyfinCollectionJob(user.id);
     }
 
     // Register daily metadata cache cleanup job — cron anchors the time to

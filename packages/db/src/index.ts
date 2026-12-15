@@ -330,6 +330,32 @@ export async function runMigrations() {
         ALTER COLUMN "token_expires_at" DROP NOT NULL
     `);
 
+    // 0025 — drizzle/0020_rss_push.sql: guarded RSS drafts/templates and plugin pairing.
+    // Reuse the same idempotent DDL if an older journal was recorded without execution.
+    const { readFile } = await import("node:fs/promises");
+    const rssDdl = await readFile(resolve(migrationsFolder, "0020_rss_push.sql"), "utf8");
+    for (const statement of rssDdl.split("--> statement-breakpoint")) {
+        if (statement.trim()) await db.execute(sql.raw(statement));
+    }
+
+    // drizzle/0022_rss_pause_actions.sql: retain local pause attempts across restarts.
+    const pauseActionsDdl = await readFile(
+        resolve(migrationsFolder, "0022_rss_pause_actions.sql"),
+        "utf8",
+    );
+    for (const statement of pauseActionsDdl.split("--> statement-breakpoint")) {
+        if (statement.trim()) await db.execute(sql.raw(statement));
+    }
+
+    // drizzle/0023_rss_connection_revision.sql: local configuration CAS, not NAS identity.
+    const connectionRevisionDdl = await readFile(
+        resolve(migrationsFolder, "0023_rss_connection_revision.sql"),
+        "utf8",
+    );
+    for (const statement of connectionRevisionDdl.split("--> statement-breakpoint")) {
+        if (statement.trim()) await db.execute(sql.raw(statement));
+    }
+
     await client.end();
     console.log("[db] Migrations complete");
 }

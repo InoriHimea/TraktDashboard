@@ -46,7 +46,7 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("fetchJellyfinLibraries", () => {
-    it("strips a trailing slash from the base URL and sends the API key header", async () => {
+    it("strips a trailing slash from the base URL and sends MediaBrowser authorization", async () => {
         const fetchMock = routedFetch([
             [/\/Users$/, () => jsonRes(200, [{ Id: "u1", Name: "himea" }])],
             [/\/Users\/u1\/Views$/, () => jsonRes(200, { Items: [] })],
@@ -55,7 +55,10 @@ describe("fetchJellyfinLibraries", () => {
         expect(fetchMock).toHaveBeenCalledWith(
             "http://jellyfin.local:8096/Users",
             expect.objectContaining({
-                headers: expect.objectContaining({ "X-Emby-Token": "secret-key" }),
+                headers: expect.objectContaining({
+                    Authorization:
+                        'MediaBrowser Client="TraktDashboard", Device="Server", DeviceId="trakt-dashboard", Version="1.0", Token="secret-key"',
+                }),
             }),
         );
     });

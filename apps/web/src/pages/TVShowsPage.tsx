@@ -28,12 +28,17 @@ export default function TVShowsPage() {
     }, [search]);
 
     const {
-        data: shows,
+        data,
         isLoading,
         error,
         refetch,
         isFetching,
+        fetchNextPage,
+        hasNextPage,
+        isFetchingNextPage,
     } = useShowsProgress(filter, debouncedSearch);
+    const shows = data?.pages.flatMap((p) => p.data);
+    const total = data?.pages[0]?.total ?? 0;
 
     return (
         <MediaListPage
@@ -48,7 +53,7 @@ export default function TVShowsPage() {
             error={error}
             isFetching={isFetching}
             onRetry={() => refetch()}
-            countLabel={t("progress.count", { count: shows?.length ?? 0 })}
+            countLabel={t("progress.count", { count: total })}
             loadingLabel={t("progress.loading")}
             errorLabel={t("progress.loadFailed")}
             emptyLabel={t("progress.empty")}
@@ -58,6 +63,9 @@ export default function TVShowsPage() {
             renderItem={(progress, i) => (
                 <ShowCard key={progress.show.id} progress={progress} index={i} />
             )}
+            hasMore={hasNextPage}
+            isLoadingMore={isFetchingNextPage}
+            onLoadMore={() => fetchNextPage()}
         />
     );
 }

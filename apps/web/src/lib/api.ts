@@ -17,6 +17,7 @@ import type {
     WatchlistItemWithMedia,
     HistoryPage,
     JellyfinLibrary,
+    JellyfinDeleteUser,
     JellyfinEpisode,
     JellyfinMovie,
     JellyfinNowPlaying,
@@ -47,6 +48,24 @@ import type {
     RestoreHistoryResult,
     HistoryDeletionEntry,
     RestoreDeletionsResult,
+    RssTemplate,
+    RssDraft,
+    RssPushInput,
+    RssConnection,
+    RssConnectionInput,
+    RssExtensionKey,
+    RssPairingResult,
+    RssLifecyclePreview,
+    RssLifecycleManagement,
+    RssLifecyclePolicy,
+    RssLifecyclePolicyInput,
+    RssLifecycleCheckResult,
+    RssPauseActionPage,
+    RssManualPauseAvailability,
+    RssManualPausePreviewInput,
+    RssManualPausePreview,
+    RssManualPauseConfirmInput,
+    RssManualPauseResult,
 } from "@trakt-dashboard/types";
 
 const API_BASE = "/api";
@@ -81,9 +100,106 @@ async function request<T>(path: string, options?: RequestInit, base = API_BASE):
 }
 
 export const api = {
+    rss: {
+        listTemplates: () => request<ApiResponse<RssTemplate[]>>("/rss/templates"),
+        createTemplate: (input: Pick<RssTemplate, "name" | "source" | "config">) =>
+            request<ApiResponse<RssTemplate>>("/rss/templates", {
+                method: "POST",
+                body: JSON.stringify(input),
+            }),
+        importNasTemplates: () =>
+            request<ApiResponse<RssTemplate[]>>("/rss/templates/import-nas", { method: "POST" }),
+        listDrafts: () => request<ApiResponse<RssDraft[]>>("/rss/drafts"),
+        createDraft: (input: RssPushInput) =>
+            request<ApiResponse<RssDraft>>("/rss/drafts", {
+                method: "POST",
+                body: JSON.stringify(input),
+            }),
+        previewDraft: (id: number) =>
+            request<ApiResponse<RssDraft>>(`/rss/drafts/${id}/preview`, { method: "POST" }),
+        previewLifecycle: (id: number) =>
+            request<ApiResponse<RssLifecyclePreview>>(`/rss/drafts/${id}/lifecycle-preview`, {
+                cache: "no-store",
+            }),
+        getLifecycleManagement: (id: number) =>
+            request<ApiResponse<RssLifecycleManagement>>(`/rss/drafts/${id}/lifecycle-management`, {
+                cache: "no-store",
+            }),
+        saveLifecyclePolicy: (id: number, input: RssLifecyclePolicyInput) =>
+            request<ApiResponse<RssLifecyclePolicy>>(`/rss/drafts/${id}/lifecycle-policy`, {
+                method: "PUT",
+                body: JSON.stringify(input),
+            }),
+        checkLifecycle: (id: number) =>
+            request<ApiResponse<RssLifecycleCheckResult>>(`/rss/drafts/${id}/lifecycle-check`, {
+                method: "POST",
+            }),
+        submitDraft: (id: number) =>
+            request<ApiResponse<RssDraft>>(`/rss/drafts/${id}/submit`, { method: "POST" }),
+        getConnection: () => request<ApiResponse<RssConnection>>("/rss/connection"),
+        saveConnection: (input: RssConnectionInput) =>
+            request<ApiResponse<RssConnection>>("/rss/connection", {
+                method: "PUT",
+                body: JSON.stringify(input),
+            }),
+        testConnection: () =>
+            request<
+                ApiResponse<{
+                    ok: boolean;
+                    parsers: { id: number; name: string }[];
+                    tasksCount: number;
+                }>
+            >("/rss/connection/test", { method: "POST" }),
+        getManualPauseAvailability: () =>
+            request<ApiResponse<RssManualPauseAvailability>>("/rss/manual-pause", {
+                cache: "no-store",
+            }),
+        previewManualPause: (input: RssManualPausePreviewInput) =>
+            request<ApiResponse<RssManualPausePreview>>("/rss/manual-pause/preview", {
+                method: "POST",
+                cache: "no-store",
+                body: JSON.stringify(input),
+            }),
+        confirmManualPause: (input: RssManualPauseConfirmInput) =>
+            request<ApiResponse<RssManualPauseResult>>("/rss/manual-pause/confirm", {
+                method: "POST",
+                cache: "no-store",
+                body: JSON.stringify(input),
+            }),
+        listPauseActions: (beforeId?: number) =>
+            request<ApiResponse<RssPauseActionPage>>(
+                `/rss/pause-actions${beforeId === undefined ? "" : `?beforeId=${encodeURIComponent(String(beforeId))}`}`,
+                { cache: "no-store" },
+            ),
+        listExtensionKeys: () => request<ApiResponse<RssExtensionKey[]>>("/rss/extension-keys"),
+        createExtensionKey: (label: string) =>
+            request<ApiResponse<RssPairingResult>>("/rss/extension-keys", {
+                method: "POST",
+                body: JSON.stringify({ label }),
+            }),
+        revokeExtensionKey: (id: number) =>
+            request<ApiResponse<{ ok: true }>>(`/rss/extension-keys/${id}/revoke`, {
+                method: "POST",
+            }),
+    },
     auth: {
         me: () => request<AuthStatus>("/auth/me", undefined, ""),
         logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }, ""),
+        trakt: {
+            startDeviceAuth: () =>
+                request<{
+                    userCode: string;
+                    verificationUrl: string;
+                    expiresIn: number;
+                    interval: number;
+                }>("/auth/trakt/device", { method: "POST" }, ""),
+            pollDeviceAuth: () =>
+                request<{ status: "pending" | "authorized"; traktUsername?: string }>(
+                    "/auth/trakt/device/poll",
+                    { method: "POST" },
+                    "",
+                ),
+        },
         local: {
             register: (data: { username: string; password: string }) =>
                 request<{ ok: boolean; userId: number; localUsername: string }>(
@@ -338,6 +454,11 @@ export const api = {
             }),
     },
     jellyfin: {
+        deletionUsers: (signal?: AbortSignal) =>
+            request<ApiResponse<JellyfinDeleteUser[]> & { bindingRevision: string }>(
+                "/jellyfin/delete-users",
+                { signal, cache: "no-store" },
+            ),
         libraries: () => request<ApiResponse<JellyfinLibrary[]>>("/jellyfin/libraries"),
         testLibraries: (url: string, apiKey: string) =>
             request<ApiResponse<JellyfinLibrary[]>>("/jellyfin/libraries", {
@@ -476,7 +597,13 @@ export const api = {
             return request<{ inCollection: boolean }>(`/collection/check?${p}`);
         },
         sync: () =>
-            request<{ ok: boolean; synced: number }>("/collection/sync", { method: "POST" }),
+            request<{
+                ok: boolean;
+                added: number;
+                updated: number;
+                skipped: number;
+                configured: boolean;
+            }>("/collection/sync", { method: "POST" }),
         clearRemote: () =>
             request<ApiResponse<{ removed: number }>>("/collection/clear-remote", {
                 method: "POST",

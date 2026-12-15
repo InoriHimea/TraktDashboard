@@ -22,6 +22,8 @@ import {
     getJellyfinTopItems,
     getJellyfinPlayHeatmap,
 } from "../services/jellyfin.js";
+import { fetchJellyfinDeleteUsers } from "../services/jellyfin-delete-user.js";
+import { jellyfinDeleteBindingRevision } from "../lib/jellyfin-delete-binding.js";
 import { parseBoundedInt } from "../lib/number.js";
 import { decryptToken } from "../lib/encrypt.js";
 import { resolveApiSecret } from "../lib/secret.js";
@@ -106,6 +108,39 @@ jellyfinRoutes.get("/now-playing", async (c) => {
         return c.json({ data });
     } catch {
         return c.json({ data: null });
+    }
+});
+
+// GET /api/jellyfin/delete-users — explicit selection, never an implicit default.
+jellyfinRoutes.get("/delete-users", async (c) => {
+    const userId = c.get("userId");
+    try {
+        const [row] = await getDb()
+            .select({
+                url: userSettings.jellyfinUrl,
+                key: userSettings.jellyfinApiKey,
+                boundUserId: userSettings.jellyfinAutoDeleteUserId,
+                enabled: userSettings.jellyfinAutoDeleteEnabled,
+                libraryIds: userSettings.jellyfinAutoDeleteLibraryIds,
+            })
+            .from(userSettings)
+            .where(eq(userSettings.userId, userId));
+        if (!row?.url || !row.key) return c.json({ error: "Jellyfin not configured" }, 503);
+        const secret = resolveApiSecret();
+        const cfg = { url: row.url, apiKey: decryptToken(row.key, secret) };
+        const bindingRevision = jellyfinDeleteBindingRevision(
+            userId,
+            row.url,
+            row.key,
+            row.boundUserId,
+            row.enabled,
+            row.libraryIds,
+            secret,
+        );
+        if (!bindingRevision) return c.json({ error: "Jellyfin binding unavailable" }, 503);
+        return c.json({ data: await fetchJellyfinDeleteUsers(cfg), bindingRevision });
+    } catch {
+        return c.json({ error: "Failed to fetch Jellyfin deletion users" }, 502);
     }
 });
 

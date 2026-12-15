@@ -1,4 +1,7 @@
-FROM node:22-alpine AS builder
+# For isolated builds, pass digest-pinned equivalents of these two base images.
+ARG NODE_BASE_IMAGE=node:22-alpine
+ARG NGINX_BASE_IMAGE=nginx:1.27-alpine
+FROM ${NODE_BASE_IMAGE} AS builder
 WORKDIR /app
 
 # Build args for registry configuration
@@ -14,6 +17,7 @@ RUN if [ "${APK_MIRROR}" != "https://dl-cdn.alpinelinux.org/alpine" ]; then \
 RUN npm install -g pnpm@10.19.0 --registry=${NPM_REGISTRY}
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY patches/ ./patches/
 COPY packages/types/package.json ./packages/types/
 COPY packages/db/package.json ./packages/db/
 COPY apps/web/package.json ./apps/web/
@@ -33,7 +37,7 @@ WORKDIR /app/apps/web
 RUN pnpm build
 
 # ─── Nginx ────────────────────────────────────────────────────────────────────
-FROM nginx:1.27-alpine AS runner
+FROM ${NGINX_BASE_IMAGE} AS runner
 
 # Build args for registry configuration
 ARG APK_MIRROR=https://dl-cdn.alpinelinux.org/alpine
@@ -44,6 +48,10 @@ RUN if [ "${APK_MIRROR}" != "https://dl-cdn.alpinelinux.org/alpine" ]; then \
     fi
 
 COPY --from=builder /app/apps/web/dist /usr/share/nginx/html
+# A private build context carries 0600 file modes into dist (Vite copies public/ verbatim), and
+# nginx serves these files from its unprivileged worker.
+RUN find /usr/share/nginx/html -type d -exec chmod 755 {} \; \
+    && find /usr/share/nginx/html -type f -exec chmod 644 {} \;
 COPY apps/web/nginx.conf /etc/nginx/conf.d/default.conf
 
 EXPOSE 80

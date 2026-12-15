@@ -350,7 +350,8 @@ export interface SearchResult {
     traktId: number;
     slug: string;
     title: string;
-    year: number;
+    // Local library rows may not carry a usable year (e.g. missing air date)
+    year: number | null;
     tmdbId: number | null;
     posterPath: string | null;
     localId: number | null;
@@ -406,6 +407,8 @@ export interface TraktOfficialStats {
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────
 
+export type * from "./rss.js";
+
 export interface User {
     id: number;
     localUsername: string | null;
@@ -432,11 +435,20 @@ export interface UserSettings {
     jellyfinUrl: string | null;
     jellyfinApiKey: string | null;
     jellyfinAutoDeleteLibraryIds: string[] | null;
+    jellyfinAutoDeleteUserId?: string | null;
+    jellyfinAutoDeleteBindingAvailable?: boolean;
+    jellyfinAutoDeleteBindingRevision?: string | null;
     jellyfinAutoDeleteEnabled: boolean;
     notificationEventTypes: string[];
 }
 
 // ─── Jellyfin ─────────────────────────────────────────────────────────────────
+
+export interface JellyfinDeleteUser {
+    id: string;
+    name: string;
+    disabled: boolean;
+}
 
 export interface JellyfinLibrary {
     id: string;

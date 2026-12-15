@@ -33,6 +33,9 @@ interface MediaListPageProps<T> {
     renderItem: (item: T, index: number) => React.ReactNode;
     hideFilters?: boolean;
     headerSlot?: React.ReactNode;
+    hasMore?: boolean;
+    isLoadingMore?: boolean;
+    onLoadMore?: () => void;
 }
 
 export function MediaListPage<T>({
@@ -56,8 +59,30 @@ export function MediaListPage<T>({
     renderItem,
     hideFilters = false,
     headerSlot,
+    hasMore = false,
+    isLoadingMore = false,
+    onLoadMore,
 }: MediaListPageProps<T>) {
     const searchRef = useRef<HTMLInputElement>(null);
+    const sentinelRef = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+        if (!hasMore || isLoadingMore || !onLoadMore) return;
+        const el = sentinelRef.current;
+        if (!el || typeof IntersectionObserver === "undefined") return;
+        let active = true;
+        const observer = new IntersectionObserver(
+            (entries) => {
+                if (active && entries.some((e) => e.isIntersecting)) onLoadMore();
+            },
+            { rootMargin: "400px" },
+        );
+        observer.observe(el);
+        return () => {
+            active = false;
+            observer.disconnect();
+        };
+    }, [hasMore, isLoadingMore, onLoadMore]);
 
     useEffect(() => {
         const handler = (e: KeyboardEvent) => {
@@ -217,6 +242,26 @@ export function MediaListPage<T>({
                             {items?.map((item, i) => renderItem(item, i))}
                         </AnimatePresence>
                     </motion.div>
+                )}
+
+                {hasMore && items && items.length > 0 && (
+                    <div ref={sentinelRef} className="flex justify-center pt-4">
+                        <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={isLoadingMore}
+                            icon={
+                                <Loader2
+                                    size={13}
+                                    className={isLoadingMore ? "animate-spin" : undefined}
+                                />
+                            }
+                            onClick={onLoadMore}
+                        >
+                            {t("common.loadMore")}
+                        </Button>
+                    </div>
                 )}
             </div>
         </div>

@@ -113,7 +113,10 @@ function createMockDb(selectResults: SelectResult[] = [], insertReturning: unkno
         insertReturning: [...insertReturning],
     };
     const db = {
-        select: vi.fn(() => new SelectBuilder(state.selectResults.shift() ?? [])),
+        select: vi.fn(
+            (_fields?: Record<string, unknown>) =>
+                new SelectBuilder(state.selectResults.shift() ?? []),
+        ),
         selectDistinct: vi.fn(() => new SelectBuilder(state.selectResults.shift() ?? [])),
         insert: vi.fn(() => new InsertBuilder(state)),
         delete: vi.fn(() => new DeleteBuilder(state)),
@@ -282,6 +285,37 @@ describe("POST /movies/:id/watch", () => {
         const body = (await res.json()) as { ok: boolean };
         expect(body.ok).toBe(true);
     });
+
+    it.each(["2026-06-01 12:00:00+00", "2026-06-01 20:00:00+08"])(
+        "decodes the driver's aggregate timestamp when marking watched (%s)",
+        async (rawTimestamp) => {
+            const db = createMockDb([[makeMovie()], []], [[{ id: 101 }]]);
+            db.select.mockImplementation((fields) => {
+                if (fields?.lastWatched) {
+                    const aggregate = fields.lastWatched as {
+                        decoder: { mapFromDriverValue(value: string): unknown };
+                    };
+                    return new SelectBuilder([
+                        {
+                            count: "1",
+                            lastWatched: aggregate.decoder.mapFromDriverValue(rawTimestamp),
+                        },
+                    ]);
+                }
+                return new SelectBuilder(db.__state.selectResults.shift() ?? []);
+            });
+            dbMockState.db = db;
+
+            const res = await app().request("/movies/9/watch", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ watchedAt: now.toISOString() }),
+            });
+
+            expect(res.status).toBe(201);
+            expect(db.__state.insertValues[1]).toMatchObject({ watchCount: 1, lastWatchedAt: now });
+        },
+    );
 
     it("reuses existing history row when duplicate", async () => {
         const movie = makeMovie();

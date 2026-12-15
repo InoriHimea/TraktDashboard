@@ -69,6 +69,9 @@ class SelectBuilder implements PromiseLike<Row[]> {
     limit() {
         return this;
     }
+    for() {
+        return this;
+    }
     then<T1 = Row[], T2 = never>(
         ok?: ((value: Row[]) => T1 | PromiseLike<T1>) | null,
         fail?: ((reason: unknown) => T2 | PromiseLike<T2>) | null,
@@ -134,6 +137,13 @@ function createMockDb() {
         insert: vi.fn((table: unknown) => new InsertBuilder(insertQueues, table, captured)),
         update: vi.fn(() => new NoopWriteBuilder()),
         delete: vi.fn(() => new NoopWriteBuilder()),
+        execute: vi.fn().mockResolvedValue([]),
+        transaction: vi.fn(async function (
+            this: unknown,
+            callback: (tx: unknown) => Promise<unknown>,
+        ) {
+            return callback(this);
+        }),
     };
 }
 
@@ -443,6 +453,72 @@ describe("forceSyncShow", () => {
         await forceSyncShow(USER_ID, SHOW_ID);
 
         const historyInsert = db.__captured.find((c) => c.table === watchHistoryTable);
-        expect(historyInsert?.values).toMatchObject({ userId: USER_ID, episodeId: 42 });
+        expect(historyInsert?.values).toMatchObject({
+            userId: USER_ID,
+            episodeId: 42,
+            source: "trakt",
+        });
     });
+
+    it.each([
+        { label: "play with seconds", offsetMs: 102_000, playId: "1234", inserts: false },
+        { label: "progress-only play", offsetMs: 45_000, playId: null, inserts: true },
+        { label: "same instant", offsetMs: 0, playId: "1234", inserts: false },
+        { label: "same local instant", offsetMs: 0, playId: null, inserts: false },
+        { label: "separate viewing", offsetMs: 121_000, playId: "1234", inserts: true },
+    ])(
+        "handles $label without creating a nearby duplicate",
+        async ({ offsetMs, playId, inserts }) => {
+            const db = createMockDb();
+            queueSelect(db, showsTable, [
+                { id: SHOW_ID, tmdbId: 100, traktId: 300, title: "Test Show" },
+            ]);
+            queueSelect(db, userSettingsTable, [{ displayLanguage: null }]);
+            queueInsert(db, showsTable, [{ id: SHOW_ID }]);
+            queueInsert(db, seasonsTable, [{ id: 10 }]);
+            queueSelect(db, episodesTable, [
+                { id: 42, showId: SHOW_ID, seasonNumber: 1, episodeNumber: 1 },
+            ]);
+            const watchedAt = new Date("2026-01-01T00:00:00.000Z");
+            queueSelect(
+                db,
+                watchHistoryTable,
+                offsetMs <= 120_000 ? [{ isExactTime: offsetMs === 0, playId }] : [],
+            );
+            queueRecalcTail(db);
+            dbMockState.db = db;
+
+            traktMockState.client = createMockTrakt({
+                getShowDetail: vi.fn().mockResolvedValue(makeTraktShowDetail()),
+                getSeasons: vi.fn().mockResolvedValue([
+                    {
+                        number: 1,
+                        episode_count: 0,
+                        first_aired: "2020-01-01",
+                        overview: null,
+                        ids: {},
+                    },
+                ]),
+                getShowProgress: vi.fn().mockResolvedValue({
+                    seasons: [
+                        {
+                            number: 1,
+                            episodes: [
+                                {
+                                    number: 1,
+                                    completed: true,
+                                    last_watched_at: watchedAt.toISOString(),
+                                },
+                            ],
+                        },
+                    ],
+                }),
+            });
+
+            await forceSyncShow(USER_ID, SHOW_ID);
+            expect(db.__captured.filter((entry) => entry.table === watchHistoryTable)).toHaveLength(
+                inserts ? 1 : 0,
+            );
+        },
+    );
 });

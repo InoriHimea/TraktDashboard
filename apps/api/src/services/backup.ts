@@ -1,5 +1,11 @@
 import { spawn } from "node:child_process";
 import { createGzip, gunzipSync } from "node:zlib";
+import {
+    decodeWebDAVHref,
+    resolveWebDAVBackupUrl,
+    webdavBackupFolder,
+    webdavUploadUrl,
+} from "./webdav-path.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -263,15 +269,14 @@ function webdavAuth(cfg: WebDAVConfig): string {
 }
 
 function webdavBackupPath(cfg: WebDAVConfig, filename: string): string {
-    const base = cfg.url.replace(/\/$/, "");
-    return `${base}/MediaDashBackups/${filename}`;
+    return webdavUploadUrl(cfg.url, filename).href;
 }
 
 export async function ensureWebDAVFolder(cfg: WebDAVConfig): Promise<void> {
-    const base = cfg.url.replace(/\/$/, "");
-    const folderUrl = `${base}/MediaDashBackups`;
+    const folderUrl = webdavBackupFolder(cfg.url).href;
     const res = await fetch(folderUrl, {
         method: "MKCOL",
+        redirect: "error",
         headers: { Authorization: webdavAuth(cfg) },
     });
     // 201 Created, 200 OK, 405 Method Not Allowed (folder exists), 207 Multi-Status — all OK
@@ -285,10 +290,11 @@ export async function uploadToWebDAV(
     buffer: Buffer,
     filename: string,
 ): Promise<void> {
-    await ensureWebDAVFolder(cfg);
     const url = webdavBackupPath(cfg, filename);
+    await ensureWebDAVFolder(cfg);
     const res = await fetch(url, {
         method: "PUT",
+        redirect: "error",
         headers: {
             Authorization: webdavAuth(cfg),
             "Content-Type": "application/gzip",
@@ -302,14 +308,14 @@ export async function uploadToWebDAV(
 }
 
 export async function listWebDAVBackups(cfg: WebDAVConfig): Promise<BackupFile[]> {
-    const base = cfg.url.replace(/\/$/, "");
-    const folderUrl = `${base}/MediaDashBackups/`;
+    const folderUrl = webdavBackupFolder(cfg.url).href;
     const body = `<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:">
-  <D:prop><D:displayname/><D:getcontentlength/><D:creationdate/></D:prop>
+  <D:prop><D:displayname/><D:getcontentlength/><D:creationdate/><D:resourcetype/></D:prop>
 </D:propfind>`;
     const res = await fetch(folderUrl, {
         method: "PROPFIND",
+        redirect: "error",
         headers: {
             Authorization: webdavAuth(cfg),
             "Content-Type": "application/xml",
@@ -321,48 +327,48 @@ export async function listWebDAVBackups(cfg: WebDAVConfig): Promise<BackupFile[]
     if (!res.ok) throw new Error(`WebDAV PROPFIND failed: ${res.status}`);
 
     const xml = await res.text();
-    // Simple regex parse — avoid pulling in xml2js
     const files: BackupFile[] = [];
     const responseRe = /<D:response>([\s\S]*?)<\/D:response>/gi;
     let m: RegExpExecArray | null;
     while ((m = responseRe.exec(xml)) !== null) {
         const block = m[1];
-        const href = /<D:href>(.*?)<\/D:href>/i.exec(block)?.[1] ?? "";
-        const name = decodeURIComponent(href.split("/").pop() ?? "");
-        if (!name || !name.endsWith(".gz")) continue;
-        const size = Number(
-            /<D:getcontentlength>(.*?)<\/D:getcontentlength>/i.exec(block)?.[1] ?? 0,
-        );
-        const created =
-            /<D:creationdate>(.*?)<\/D:creationdate>/i.exec(block)?.[1] ?? new Date().toISOString();
-        files.push({ name, fileId: href, sizeBytes: size, createdAt: created, provider: "webdav" });
+        try {
+            // Prefixes are arbitrary; conservatively exclude any collection marker.
+            if (/<(?:[^\s<>:]+:)?collection(?:\s|\/|>)/iu.test(block)) continue;
+            const href = decodeWebDAVHref(/<D:href>([\s\S]*?)<\/D:href>/i.exec(block)?.[1] ?? "");
+            const resolved = resolveWebDAVBackupHref(cfg, href);
+            const name = decodeURIComponent(resolved.pathname.split("/").pop() ?? "");
+            if (!name || !name.endsWith(".gz")) continue;
+            const size = Number(
+                /<D:getcontentlength>(.*?)<\/D:getcontentlength>/i.exec(block)?.[1] ?? 0,
+            );
+            const created =
+                /<D:creationdate>(.*?)<\/D:creationdate>/i.exec(block)?.[1] ??
+                new Date().toISOString();
+            files.push({
+                name,
+                fileId: resolved.href,
+                sizeBytes: size,
+                createdAt: created,
+                provider: "webdav",
+            });
+        } catch {
+            // One invalid href must not hide the remaining valid backups.
+        }
     }
     return files.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
-// Shared SSRF/path-traversal guard for WebDAV file operations: `filePath` is the href
-// returned by PROPFIND (a site-absolute path or full URL). Constrain it to the configured
-// server origin AND the backup folder so a crafted fileId cannot make the server issue an
-// authenticated request to an arbitrary host or touch files outside MediaDashBackups.
-// Check the raw (percent-encoded) pathname — do NOT decode before checking:
-// decodeURIComponent() would turn %2F into "/" which lets a crafted path like
-// /MediaDashBackups%2F..%2Fetc pass the substring check while the actual request targets
-// a path outside the backup folder on servers that decode %2F.
+// Relative hrefs resolve against the requested backup directory, not its parent.
+// Containment uses the encoded full prefix; segment decoding only rejects ambiguity.
 function resolveWebDAVBackupHref(cfg: WebDAVConfig, filePath: string): URL {
-    const baseUrl = new URL(cfg.url);
-    const resolved = new URL(filePath, baseUrl); // absolute URLs keep their own origin
-    if (resolved.origin !== baseUrl.origin) {
-        throw new Error("WebDAV target is outside the configured server");
-    }
-    if (!resolved.pathname.includes("/MediaDashBackups/")) {
-        throw new Error("WebDAV target is outside the backup folder");
-    }
-    return resolved;
+    return resolveWebDAVBackupUrl(cfg.url, filePath);
 }
 
 export async function downloadWebDAVFile(cfg: WebDAVConfig, filePath: string): Promise<Buffer> {
     const resolved = resolveWebDAVBackupHref(cfg, filePath);
     const res = await fetch(resolved.toString(), {
+        redirect: "error",
         headers: { Authorization: webdavAuth(cfg) },
     });
     if (!res.ok) throw new Error(`WebDAV GET failed (${res.status})`);
@@ -373,6 +379,7 @@ export async function deleteWebDAVFile(cfg: WebDAVConfig, filePath: string): Pro
     const resolved = resolveWebDAVBackupHref(cfg, filePath);
     const res = await fetch(resolved.toString(), {
         method: "DELETE",
+        redirect: "error",
         headers: { Authorization: webdavAuth(cfg) },
     });
     if (!res.ok && res.status !== 404) {
@@ -646,6 +653,29 @@ async function refreshOneDriveToken(token: OneDriveToken): Promise<OneDriveToken
     };
 }
 
+async function ensureOneDriveFolder(auth: string): Promise<void> {
+    const graphBase = "https://graph.microsoft.com/v1.0";
+    const lookup = await fetch(`${graphBase}/me/drive/root:/${ONEDRIVE_FOLDER}`, {
+        headers: { Authorization: auth },
+    });
+    if (lookup.ok) return;
+    if (lookup.status !== 404) throw new Error(`OneDrive folder lookup failed (${lookup.status})`);
+
+    const create = await fetch(`${graphBase}/me/drive/root/children`, {
+        method: "POST",
+        headers: { Authorization: auth, "Content-Type": "application/json" },
+        body: JSON.stringify({
+            name: ONEDRIVE_FOLDER,
+            folder: {},
+            "@microsoft.graph.conflictBehavior": "fail",
+        }),
+    });
+    // Another concurrent backup may have created the folder after our lookup.
+    if (!create.ok && create.status !== 409) {
+        throw new Error(`OneDrive folder creation failed (${create.status})`);
+    }
+}
+
 export async function uploadToOneDrive(
     token: OneDriveToken,
     buffer: Buffer,
@@ -654,6 +684,7 @@ export async function uploadToOneDrive(
     const refreshedToken = await refreshOneDriveToken(token);
     const auth = `Bearer ${refreshedToken.access_token}`;
     const graphBase = "https://graph.microsoft.com/v1.0";
+    await ensureOneDriveFolder(auth);
 
     // For files > 4 MB create an upload session; otherwise PUT directly.
     if (buffer.byteLength > 4 * 1024 * 1024) {

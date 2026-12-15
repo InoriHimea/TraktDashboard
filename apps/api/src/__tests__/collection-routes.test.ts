@@ -11,6 +11,7 @@ const dbMockState = vi.hoisted(() => ({ db: null as unknown }));
 const traktMockState = vi.hoisted(() => ({ client: null as unknown }));
 const syncMockState = vi.hoisted(() => ({
     syncUserCollection: vi.fn(),
+    syncCollectionFromJellyfin: vi.fn(),
 }));
 
 vi.mock("@trakt-dashboard/db", async () => {
@@ -25,6 +26,7 @@ vi.mock("../services/trakt.js", () => ({
 
 vi.mock("../services/sync.js", () => ({
     syncUserCollection: syncMockState.syncUserCollection,
+    syncCollectionFromJellyfin: syncMockState.syncCollectionFromJellyfin,
 }));
 
 // ---------------------------------------------------------------------------
@@ -325,25 +327,58 @@ describe("GET /collection/check", () => {
 });
 
 describe("POST /collection/sync", () => {
-    it("returns synced count on success", async () => {
-        syncMockState.syncUserCollection.mockResolvedValue(12);
+    it("uses Jellyfin by default and returns its detailed result", async () => {
+        syncMockState.syncCollectionFromJellyfin.mockResolvedValue({
+            added: 12,
+            updated: 3,
+            skipped: 1,
+            configured: true,
+        });
 
         const res = await app().request("/collection/sync", { method: "POST" });
         expect(res.status).toBe(200);
-        const body = (await res.json()) as { ok: boolean; synced: number };
-        expect(body.ok).toBe(true);
-        expect(body.synced).toBe(12);
-        expect(syncMockState.syncUserCollection).toHaveBeenCalledWith(TEST_USER_ID);
+        const body = (await res.json()) as {
+            ok: boolean;
+            added: number;
+            updated: number;
+            skipped: number;
+        };
+        expect(body).toMatchObject({ ok: true, added: 12, updated: 3, skipped: 1 });
+        expect(syncMockState.syncCollectionFromJellyfin).toHaveBeenCalledWith(TEST_USER_ID);
+        expect(syncMockState.syncUserCollection).not.toHaveBeenCalled();
     });
 
-    it("returns 500 with error message when sync throws", async () => {
-        syncMockState.syncUserCollection.mockRejectedValue(new Error("trakt down"));
+    it("returns 409 when Jellyfin is not configured", async () => {
+        syncMockState.syncCollectionFromJellyfin.mockResolvedValue({
+            added: 0,
+            updated: 0,
+            skipped: 0,
+            configured: false,
+        });
+
+        const res = await app().request("/collection/sync", { method: "POST" });
+        expect(res.status).toBe(409);
+        const body = (await res.json()) as { ok: boolean; error: string };
+        expect(body.ok).toBe(false);
+        expect(body.error).toContain("Jellyfin");
+    });
+
+    it("returns 500 with error message when Jellyfin sync throws", async () => {
+        syncMockState.syncCollectionFromJellyfin.mockRejectedValue(new Error("Jellyfin down"));
 
         const res = await app().request("/collection/sync", { method: "POST" });
         expect(res.status).toBe(500);
         const body = (await res.json()) as { ok: boolean; error: string };
         expect(body.ok).toBe(false);
-        expect(body.error).toBe("trakt down");
+        expect(body.error).toBe("Jellyfin down");
+    });
+
+    it("keeps the legacy Trakt import behind its explicit route", async () => {
+        syncMockState.syncUserCollection.mockResolvedValue(12);
+
+        const res = await app().request("/collection/sync/trakt", { method: "POST" });
+        expect(res.status).toBe(200);
+        expect(syncMockState.syncUserCollection).toHaveBeenCalledWith(TEST_USER_ID);
     });
 });
 
@@ -613,7 +648,7 @@ describe("DELETE /collection/:id", () => {
         expect(res.status).toBe(404);
     });
 
-    it("propagates show-level deletes to Trakt and removes locally", async () => {
+    it("removes show-level rows locally without writing to Trakt", async () => {
         const item = {
             id: 1,
             userId: TEST_USER_ID,
@@ -622,16 +657,15 @@ describe("DELETE /collection/:id", () => {
             season: null,
             episode: null,
         };
-        const db = createMockDb([[item], [{ traktId: 100, tmdbId: 200 }]]);
+        const db = createMockDb([[item]]);
         dbMockState.db = db;
         const trakt = createMockTrakt();
         traktMockState.client = trakt;
 
         const res = await app().request("/collection/1", { method: "DELETE" });
         expect(res.status).toBe(200);
-        expect(trakt.removeCollectionShows).toHaveBeenCalledWith(TEST_USER_ID, [
-            { ids: { trakt: 100, tmdb: 200 } },
-        ]);
+        expect(trakt.removeCollectionShows).not.toHaveBeenCalled();
+        expect(trakt.removeCollectionMovies).not.toHaveBeenCalled();
         expect(db.delete).toHaveBeenCalledTimes(1);
     });
 
@@ -656,7 +690,7 @@ describe("DELETE /collection/:id", () => {
         expect(db.delete).toHaveBeenCalledTimes(1);
     });
 
-    it("propagates movie deletes to Trakt", async () => {
+    it("removes movie rows locally without writing to Trakt", async () => {
         const item = {
             id: 2,
             userId: TEST_USER_ID,
@@ -665,19 +699,19 @@ describe("DELETE /collection/:id", () => {
             season: null,
             episode: null,
         };
-        const db = createMockDb([[item], [{ traktId: 300, tmdbId: null }]]);
+        const db = createMockDb([[item]]);
         dbMockState.db = db;
         const trakt = createMockTrakt();
         traktMockState.client = trakt;
 
         const res = await app().request("/collection/2", { method: "DELETE" });
         expect(res.status).toBe(200);
-        expect(trakt.removeCollectionMovies).toHaveBeenCalledWith(TEST_USER_ID, [
-            { ids: { trakt: 300 } },
-        ]);
+        expect(trakt.removeCollectionShows).not.toHaveBeenCalled();
+        expect(trakt.removeCollectionMovies).not.toHaveBeenCalled();
+        expect(db.delete).toHaveBeenCalledTimes(1);
     });
 
-    it("still deletes locally when the Trakt propagation fails (best-effort)", async () => {
+    it("removes locally even when Trakt is unavailable", async () => {
         const item = {
             id: 1,
             userId: TEST_USER_ID,
@@ -686,22 +720,20 @@ describe("DELETE /collection/:id", () => {
             season: null,
             episode: null,
         };
-        const db = createMockDb([[item], [{ traktId: 100, tmdbId: null }]]);
+        const db = createMockDb([[item]]);
         dbMockState.db = db;
         traktMockState.client = createMockTrakt({
             removeCollectionShows: vi.fn().mockRejectedValue(new Error("network")),
         });
-        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
         const res = await app().request("/collection/1", { method: "DELETE" });
         expect(res.status).toBe(200);
         const body = (await res.json()) as { ok: boolean };
         expect(body.ok).toBe(true);
         expect(db.delete).toHaveBeenCalledTimes(1);
-        warn.mockRestore();
     });
 
-    it("skips Trakt propagation when the show has no external ids", async () => {
+    it("does not need Trakt ids to delete a local Collection row", async () => {
         const item = {
             id: 1,
             userId: TEST_USER_ID,
@@ -710,7 +742,7 @@ describe("DELETE /collection/:id", () => {
             season: null,
             episode: null,
         };
-        const db = createMockDb([[item], [{ traktId: null, tmdbId: null }]]);
+        const db = createMockDb([[item]]);
         dbMockState.db = db;
         const trakt = createMockTrakt();
         traktMockState.client = trakt;

@@ -10,7 +10,7 @@ import {
     watchResetCursors,
     userSettings,
 } from "@trakt-dashboard/db";
-import { eq, and, desc, asc, sql, like, inArray, isNotNull } from "drizzle-orm";
+import { eq, and, or, desc, asc, sql, like, inArray, isNotNull } from "drizzle-orm";
 import { autoDeleteJellyfinEpisode } from "../services/jellyfin.js";
 import type {
     ShowProgress,
@@ -62,7 +62,13 @@ showRoutes.get("/progress", async (c) => {
 
     const whereClause = and(
         eq(userShowProgress.userId, userId),
-        search ? like(shows.title, `%${search}%`) : undefined,
+        search
+            ? or(
+                  like(shows.title, `%${search}%`),
+                  like(shows.translatedName, `%${search}%`),
+                  like(shows.originalName, `%${search}%`),
+              )
+            : undefined,
         filter === "watching" ? eq(userShowProgress.completed, false) : undefined,
         filter === "completed" ? eq(userShowProgress.completed, true) : undefined,
     );

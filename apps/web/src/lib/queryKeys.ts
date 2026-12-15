@@ -90,12 +90,11 @@ export const queryKeys = {
             offset: number,
         ) => ["history", mediaType, startDate, endDate, limit, offset] as const,
         infinite: (mediaType: string, startDate: string | undefined, endDate: string | undefined) =>
-            ["history-infinite", mediaType, startDate, endDate] as const,
+            ["history", "infinite", mediaType, startDate, endDate] as const,
     },
 
-    // Deliberately a separate top-level key family, not nested under `history` —
-    // `history.all` (["history"]) does not cover `history-infinite`-prefixed keys
-    // either, so piggybacking here would inherit that same invalidation gap.
+    // Audit workflows keep separate top-level families; mutations explicitly
+    // invalidate the relevant history/progress result caches alongside them.
     historyDuplicates: {
         all: ["history-duplicates"] as const,
         list: (windowHours: number | undefined) => ["history-duplicates", windowHours] as const,

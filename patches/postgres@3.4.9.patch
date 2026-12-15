@@ -1,0 +1,88 @@
+diff --git a/cjs/src/index.js b/cjs/src/index.js
+index f09c61c7e998f411560b95c9a8e1ed6a97972c11..b1a3b635b2041c3536eec55f7dda6e9b189ee3ac 100644
+--- a/cjs/src/index.js
++++ b/cjs/src/index.js
+@@ -236,13 +236,19 @@ function Postgres(a, b) {
+     const queries = Queue()
+     let savepoints = 0
+       , connection
++      , connectionError
+       , prepare = null
+ 
+     try {
+       await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
+       return await Promise.race([
+         scope(connection, fn),
+-        new Promise((_, reject) => connection.onclose = reject)
++        new Promise((_, reject) => connection.onclose = error => {
++          connectionError = error
++          while (queries.length)
++            queries.shift().reject(error)
++          reject(error)
++        })
+       ])
+     } catch (error) {
+       throw error
+@@ -262,6 +268,8 @@ function Postgres(a, b) {
+           Promise.resolve(Array.isArray(x) ? Promise.all(x) : x).then(resolve, reject)
+         })
+ 
++        if (connectionError)
++          throw connectionError
+         if (uncaughtError)
+           throw uncaughtError
+       } catch (e) {
+@@ -290,6 +298,9 @@ function Postgres(a, b) {
+ 
+       function handler(q) {
+         q.catch(e => uncaughtError || (uncaughtError = e))
++        // A closed transaction must never use a dead or subsequently reused connection.
++        if (connectionError)
++          return q.reject(connectionError)
+         c.queue === full
+           ? queries.push(q)
+           : c.execute(q) || move(c, full)
+diff --git a/src/index.js b/src/index.js
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..b12578933f2361e5c374f064d0da9ec7b7e7b449 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -236,13 +236,19 @@ function Postgres(a, b) {
+     const queries = Queue()
+     let savepoints = 0
+       , connection
++      , connectionError
+       , prepare = null
+ 
+     try {
+       await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
+       return await Promise.race([
+         scope(connection, fn),
+-        new Promise((_, reject) => connection.onclose = reject)
++        new Promise((_, reject) => connection.onclose = error => {
++          connectionError = error
++          while (queries.length)
++            queries.shift().reject(error)
++          reject(error)
++        })
+       ])
+     } catch (error) {
+       throw error
+@@ -262,6 +268,8 @@ function Postgres(a, b) {
+           Promise.resolve(Array.isArray(x) ? Promise.all(x) : x).then(resolve, reject)
+         })
+ 
++        if (connectionError)
++          throw connectionError
+         if (uncaughtError)
+           throw uncaughtError
+       } catch (e) {
+@@ -290,6 +298,9 @@ function Postgres(a, b) {
+ 
+       function handler(q) {
+         q.catch(e => uncaughtError || (uncaughtError = e))
++        // A closed transaction must never use a dead or subsequently reused connection.
++        if (connectionError)
++          return q.reject(connectionError)
+         c.queue === full
+           ? queries.push(q)
+           : c.execute(q) || move(c, full)
